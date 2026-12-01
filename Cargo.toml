@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["sukima", "sukima-ebpf"]
+default-members = ["sukima"]
+
+[workspace.package]
+edition = "2024"
+
+[profile.release.package.sukima-ebpf]
+debug = 2
+codegen-units = 1
