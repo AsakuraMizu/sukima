@@ -65,8 +65,9 @@ name = "mtu-1280"
 apply = "ip link set eth0 mtu 1280"
 direct_reachable = true
 
-# The device leaves the namespace and returns with the same index, unbinding sukima's sockets and
-# detaching its XDP program on the way; sukima has to attach again.
+# The device leaves the namespace and returns with the same index. Leaving unbinds sukima's sockets
+# (the XDP program stays on the device), so sukima has to attach again. It notices the device gone
+# before it returns.
 [[case]]
 name = "interface-moved-away-and-back"
 apply = '''
@@ -75,6 +76,21 @@ ip link set eth0 netns away-$$
 ip -n away-$$ link set eth0 netns $$
 ip netns del away-$$
 ip link set eth0 up
+'''
+
+# The same with sukima stopped meanwhile: once it runs again, the device is back with the same
+# index, and only the deletion notice tells it that its sockets are unbound.
+[[case]]
+name = "interface-moved-while-frozen"
+apply = '''
+pid=$(ss -Hltnp 'sport = :7890' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
+kill -STOP $pid
+ip netns add away-$$
+ip link set eth0 netns away-$$
+ip -n away-$$ link set eth0 netns $$
+ip netns del away-$$
+ip link set eth0 up
+kill -CONT $pid
 '''
 
 [[case]]

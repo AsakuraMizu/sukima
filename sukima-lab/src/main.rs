@@ -7,9 +7,8 @@ mod topology;
 
 use std::{
     fmt, fs, io,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -20,7 +19,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::case::{Case, Env, Paths, Probe};
 
@@ -38,13 +37,13 @@ struct Args {
     /// Seconds a request may take before it counts as failed.
     #[arg(long = "timeout", default_value_t = 3)]
     timeout_secs: u64,
-    /// Also write the results as JSON to this file.
-    #[arg(long)]
-    json: Option<PathBuf>,
 }
 
-/// Parent of each case's config and log directory, relative to the repository.
+/// Parent of each case's config and log directory and of the results file,
+/// relative to the repository. run.sh hands it to the repository's owner.
 const WORK: &str = "target/sukima-lab";
+/// The results as JSON, in `WORK`.
+const RESULTS: &str = "results.json";
 
 fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
@@ -71,13 +70,15 @@ fn main() -> anyhow::Result<ExitCode> {
     }
     let jobs = args.jobs.max(1);
     println!(
-        "running {} cases, {jobs} at a time; logs in {WORK}",
+        "running {} cases, {jobs} at a time; logs and {RESULTS} in {WORK}",
         cases.len()
     );
     let table = Table::new(&cases);
     table.header();
     let reports = run_all(&cases, &env, jobs, |done, report| table.row(done, report));
-    hand_over(&env.work)?;
+    let results = env.work.join(RESULTS);
+    fs::write(&results, serde_json::to_vec_pretty(&reports)?)
+        .with_context(|| format!("write {}", results.display()))?;
 
     let unexpected: Vec<_> = reports
         .iter()
@@ -86,7 +87,7 @@ fn main() -> anyhow::Result<ExitCode> {
         .collect();
     for &(i, report) in &unexpected {
         println!();
-        print_details(report, &Path::new(WORK).join(prefix(i)));
+        print_details(&cases[i], report, &Path::new(WORK).join(prefix(i)));
     }
     println!();
     println!(
@@ -94,11 +95,6 @@ fn main() -> anyhow::Result<ExitCode> {
         reports.len(),
         unexpected.len()
     );
-
-    if let Some(path) = &args.json {
-        fs::write(path, serde_json::to_vec_pretty(&reports)?)
-            .with_context(|| format!("write {}", path.display()))?;
-    }
     Ok(if unexpected.is_empty() {
         ExitCode::SUCCESS
     } else {
@@ -144,31 +140,34 @@ fn run_all<'a>(
         .collect()
 }
 
-/// Gives the files under `work` to the owner of the working directory: the
-/// lab runs as root, the person reading the logs does not.
-fn hand_over(work: &Path) -> anyhow::Result<()> {
-    let owner = fs::metadata(".")?;
-    let status = Command::new("chown")
-        .arg("-R")
-        .arg(format!("{}:{}", owner.uid(), owner.gid()))
-        .arg(work)
-        .status()?;
-    if !status.success() {
-        bail!("chown {}: {status}", work.display());
-    }
-    Ok(())
-}
-
 /// Prints why a case did not go as expected, with the end of its sukima log.
-fn print_details(report: &Report, dir: &Path) {
+fn print_details(case: &Case, report: &Report, dir: &Path) {
     println!("{}: {}", report.name, report.verdict);
     if let Some(error) = &report.error {
         println!("  error: {error}");
     }
     if let Some(probes) = &report.probes {
-        for (path, probe) in [("direct", &probes.direct), ("sukima", &probes.sukima)] {
-            if let Err(reason) = probe {
-                println!("  {path}: {reason}");
+        match report.verdict {
+            Verdict::Invalid => println!(
+                "  direct: {}, but the case expects it to {}",
+                match &probes.direct {
+                    Ok(()) => "completed".to_owned(),
+                    Err(reason) => format!("failed ({reason})"),
+                },
+                if case.expects_direct() {
+                    "complete"
+                } else {
+                    "fail"
+                },
+            ),
+            Verdict::Fixed => {
+                let known = case.known.as_deref().unwrap_or_default();
+                println!("  sukima completed despite the known reason: {known}");
+            }
+            _ => {
+                if let Err(reason) = &probes.sukima {
+                    println!("  sukima: {reason}");
+                }
             }
         }
     }
@@ -198,7 +197,12 @@ impl Table {
         Self {
             total,
             progress_width: 2 * total.to_string().len() + 1,
-            name_width: cases.iter().map(|c| c.name.len()).max().unwrap_or(0),
+            name_width: cases
+                .iter()
+                .map(|c| c.name.len())
+                .chain(["case".len()])
+                .max()
+                .unwrap_or_default(),
         }
     }
 
@@ -235,10 +239,25 @@ impl Table {
 #[derive(Serialize)]
 struct Report<'a> {
     name: &'a str,
-    /// Each path's request; none if the case could not run.
+    /// Each path's request: null if it completed, else why not; none if the
+    /// case could not run.
+    #[serde(serialize_with = "serialize_probes")]
     probes: Option<Paths<Probe>>,
     verdict: Verdict,
     error: Option<String>,
+}
+
+fn serialize_probes<S: Serializer>(
+    probes: &Option<Paths<Probe>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    probes
+        .as_ref()
+        .map(|p| Paths {
+            direct: p.direct.as_ref().err(),
+            sukima: p.sukima.as_ref().err(),
+        })
+        .serialize(serializer)
 }
 
 impl<'a> Report<'a> {
