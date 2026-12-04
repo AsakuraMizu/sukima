@@ -1,8 +1,8 @@
 # Each case perturbs the host's network after sukima is up, then sends a streaming model API
 # request to the origin both directly and through sukima. A case passes when the request through
 # sukima completes. The direct request checks the perturbation itself: it must fail, unless the
-# case sets host_survives = true; otherwise the case is invalid. The host's interface is eth0, its
-# address 192.0.2.2/24 and its gateway 192.0.2.1.
+# case sets direct_reachable = true; otherwise the case is invalid. The host's interface is eth0,
+# its address 192.0.2.2/24 and its gateway 192.0.2.1.
 #
 # known: why sukima is expected to lose the origin, a dependency it still shares with the host. The
 # case is reported as known while sukima fails it, and fails the run once sukima passes it.
@@ -63,7 +63,7 @@ apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 egress matchall 
 [[case]]
 name = "mtu-1280"
 apply = "ip link set eth0 mtu 1280"
-host_survives = true
+direct_reachable = true
 
 # The device leaves the namespace and returns with the same index, unbinding sukima's sockets and
 # detaching its XDP program on the way; sukima has to attach again.

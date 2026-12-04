@@ -4,6 +4,6 @@
 # up in target/sukima-lab.
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
-docker build -q -t sukima-lab "$repo/sukima-lab" >/dev/null
+docker build -t sukima-lab "$repo/sukima-lab"
 exec docker run --rm --init --privileged --network none -v "$repo:$repo" -w "$repo" sukima-lab \
     "$repo/target/debug/sukima-lab" "$@"

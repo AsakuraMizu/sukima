@@ -38,11 +38,11 @@ pub struct Case {
     pub name: String,
     /// Shell script run in the host after sukima is up; none for a baseline.
     pub apply: Option<String>,
-    /// Whether the host's own request still completes after `apply`. Most
+    /// Whether the direct request still completes after `apply`. Most
     /// perturbations are meant to break the host; one that does not is not
     /// the perturbation the case means to test.
     #[serde(default)]
-    pub host_survives: bool,
+    pub direct_reachable: bool,
     /// Why sukima is expected to lose the origin: a dependency it still shares
     /// with the host.
     pub known: Option<String>,
@@ -92,9 +92,9 @@ impl Case {
         })
     }
 
-    /// Returns whether the host's own request should complete.
-    pub fn host_reaches(&self) -> bool {
-        self.apply.is_none() || self.host_survives
+    /// Returns whether the direct request should complete.
+    pub fn expects_direct(&self) -> bool {
+        self.apply.is_none() || self.direct_reachable
     }
 }
 
