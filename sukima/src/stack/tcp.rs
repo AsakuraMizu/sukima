@@ -36,6 +36,7 @@ impl Net {
             stack.sockets.add(socket)
         };
         self.kick();
+        let start = std::time::Instant::now();
         // Dropping the stream on failure closes the socket.
         let stream = TcpStream {
             net: self.clone(),
@@ -47,10 +48,19 @@ impl Net {
                     socket.set_timeout(None);
                     Poll::Ready(Ok(()))
                 }
-                tcp::State::Closed => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("connect to {addr}:{port} failed"),
-                ))),
+                tcp::State::Closed => {
+                    Poll::Ready(Err(if start.elapsed() >= CONNECT_TIMEOUT.into() {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("connect to {addr}:{port} timed out"),
+                        )
+                    } else {
+                        io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!("connect to {addr}:{port} refused"),
+                        )
+                    }))
+                }
                 _ => {
                     socket.register_send_waker(cx.waker());
                     Poll::Pending
@@ -62,13 +72,18 @@ impl Net {
     }
 }
 
-/// Removes closed sockets whose connection is gone.
+/// Removes closed sockets whose connection is gone, and resets those that keep
+/// receiving data nobody will read.
 pub(super) fn reap(stack: &mut Stack) {
     stack.closing.retain(|&handle| {
-        let state = stack.sockets.get::<tcp::Socket>(handle).state();
-        let gone = matches!(state, tcp::State::Closed | tcp::State::TimeWait);
+        let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+        let gone = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
         if gone {
             stack.sockets.remove(handle);
+        } else if socket.recv_queue() > 0 {
+            // The reset goes out on the next poll, and the socket is removed
+            // after it.
+            socket.abort();
         }
         !gone
     });

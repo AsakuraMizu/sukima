@@ -8,12 +8,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     future::poll_fn,
+    hash::{BuildHasher as _, RandomState},
     io,
     net::Ipv4Addr,
     pin::pin,
     rc::Rc,
     task::{Poll, Waker},
-    time::Duration,
+    time::{self as std_time, Duration},
 };
 
 use compio::{runtime::fd::PollFd, time};
@@ -47,6 +48,9 @@ struct Stack {
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_port: u16,
+    /// Start of smoltcp's time, on the monotonic clock so that steps of the
+    /// wall clock do not move its timers.
+    epoch: std_time::Instant,
 }
 
 /// Wakes the driver when a socket has new work for the stack outside of
@@ -59,10 +63,10 @@ struct Kick {
 
 impl Net {
     pub fn new(mut device: Device, config: &Config) -> Self {
-        let now = Instant::now();
+        let seed = RandomState::new().hash_one(());
         let mut iface_config = IfaceConfig::new(device.mac().into());
-        iface_config.random_seed = now.total_micros() as u64;
-        let mut iface = Interface::new(iface_config, &mut device, now);
+        iface_config.random_seed = seed;
+        let mut iface = Interface::new(iface_config, &mut device, Instant::ZERO);
         iface.update_ip_addrs(|addrs| {
             addrs
                 .push(IpCidr::Ipv4(config.address))
@@ -83,7 +87,8 @@ impl Net {
                 dns,
                 hosts: config.hosts.clone(),
                 closing: vec![],
-                next_port: 49152 + (now.total_millis() % 16384) as u16,
+                next_port: 49152 + (seed % 16384) as u16,
+                epoch: std_time::Instant::now(),
             })),
             kick: Rc::default(),
         }
@@ -121,7 +126,7 @@ impl Net {
     fn poll(&self) -> Option<Duration> {
         let mut stack = self.stack.borrow_mut();
         let stack = &mut *stack;
-        let now = Instant::now();
+        let now = Instant::from_micros(stack.epoch.elapsed().as_micros() as i64);
         stack.iface.poll(now, &mut stack.device, &mut stack.sockets);
         tcp::reap(stack);
         stack.iface.poll_delay(now, &stack.sockets).map(Into::into)

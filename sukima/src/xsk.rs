@@ -11,7 +11,7 @@ use std::{
 };
 
 use smoltcp::{
-    phy::{self, DeviceCapabilities, Medium},
+    phy::{self, Checksum, DeviceCapabilities, Medium},
     time::Instant,
     wire::EthernetAddress,
 };
@@ -54,6 +54,8 @@ struct Tx {
     base: NonNull<u8>,
     /// Umem offsets of frames neither in the TX ring nor awaiting completion.
     free: Vec<u64>,
+    /// Receives the frames sent while every TX frame is in use; they are lost.
+    spare: Vec<u8>,
 }
 
 impl Device {
@@ -80,6 +82,7 @@ impl Device {
                         completion,
                         base: queue.base,
                         free: (RING..2 * RING).map(|i| u64::from(i * FRAME)).collect(),
+                        spare: vec![0; MTU],
                     });
                 }
                 Ok(queue)
@@ -187,9 +190,6 @@ impl phy::Device for Device {
 
     fn receive(&mut self, _: Instant) -> Option<(RxToken<'_>, TxToken<'_>)> {
         self.tx.reap();
-        if self.tx.free.is_empty() {
-            return None;
-        }
         let n = self.queues.len();
         let (i, desc) = (0..n)
             .map(|k| (self.next + k) % n)
@@ -206,13 +206,20 @@ impl phy::Device for Device {
 
     fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
         self.tx.reap();
-        (!self.tx.free.is_empty()).then_some(TxToken(&mut self.tx))
+        Some(TxToken(&mut self.tx))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = MTU;
+        // TCP and UDP checksums of received frames are not verified. Frames
+        // from a sender on the same machine (veth, a hypervisor's virtio) and
+        // frames merged by GRO carry only the pseudo-header checksum, which
+        // the kernel would have marked as such, but AF_XDP passes on only the
+        // bytes. The IP header checksum is still verified.
+        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.udp = Checksum::Tx;
         caps
     }
 }
@@ -251,10 +258,18 @@ pub struct TxToken<'a>(&'a mut Tx);
 impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let tx = self.0;
-        let addr = tx
-            .free
-            .pop()
-            .expect("receive and transmit only hand out tokens with a free frame");
+        // Every TX frame still queued means sendto() has been failing, as
+        // while the link is down. Retrying it may free some; if not, the frame
+        // is lost like one dropped on the wire, and smoltcp's retransmit timers
+        // pace further attempts.
+        let addr = tx.free.pop().or_else(|| {
+            tx.ring.wake();
+            tx.reap();
+            tx.free.pop()
+        });
+        let Some(addr) = addr else {
+            return f(&mut tx.spare[..len]);
+        };
         // SAFETY: free frames are owned by us until submitted; `len` is at most
         // the MTU, below the frame size.
         let frame =

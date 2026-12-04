@@ -14,7 +14,7 @@ http = "1.5.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "server", "http1"] }
 serde = { version = "1.0.229", features = ["derive"] }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "log", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dns", "async"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "log", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dns", "dns-max-server-count-4", "async"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
