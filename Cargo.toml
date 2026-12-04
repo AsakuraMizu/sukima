@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["sukima", "sukima-ebpf"]
-default-members = ["sukima"]
+members = ["sukima", "sukima-ebpf", "sukima-lab"]
+default-members = ["sukima", "sukima-lab"]
 
 [workspace.package]
 edition = "2024"

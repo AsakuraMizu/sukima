@@ -1,0 +1,14 @@
+# Tools the lab runs inside each case's namespaces. Binaries built on hosts with a glibc newer
+# than this image's do not run in it.
+FROM ubuntu:26.04
+# libatomic1 is a dependency of the official Node.js build that pnpm installs.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    iproute2 nftables procps curl ca-certificates dnsmasq-base ethtool tcpdump libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+# JavaScript runtimes and tools, all installed through pnpm.
+ENV PNPM_HOME=/opt/pnpm
+ENV PATH=$PNPM_HOME/bin:$PATH
+RUN curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.26.0 PNPM_NO_MODIFY_PATH=1 sh - \
+    && pnpm runtime set node 26.14.0 -g
+# The origin's model API mock.
+RUN pnpm add -g @copilotkit/aimock@1.49.1

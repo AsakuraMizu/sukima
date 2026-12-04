@@ -1,0 +1,76 @@
+# Each case perturbs the host's network after sukima is up, then sends a streaming model API
+# request to the origin both directly and through sukima. A case passes when the request through
+# sukima completes. The direct request checks the perturbation itself: it must fail, unless the
+# case sets host_survives = true; otherwise the case is invalid. The host's interface is eth0, its
+# address 192.0.2.2/24 and its gateway 192.0.2.1.
+#
+# known: why sukima is expected to lose the origin, a dependency it still shares with the host. The
+# case is reported as known while sukima fails it, and fails the run once sukima passes it.
+
+[[case]]
+name = "baseline"
+
+[[case]]
+name = "address-deleted"
+apply = "ip addr del 192.0.2.2/24 dev eth0"
+
+[[case]]
+name = "default-route-deleted"
+apply = "ip route del default"
+
+[[case]]
+name = "gateway-neighbor-poisoned"
+apply = "ip neigh replace 192.0.2.1 lladdr 02:00:00:00:00:01 dev eth0 nud permanent"
+
+[[case]]
+name = "resolver-unreachable"
+apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"
+
+[[case]]
+name = "nft-output-drop"
+apply = '''
+nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }
+     add rule inet t o oif lo accept'
+'''
+
+[[case]]
+name = "nft-input-drop"
+apply = '''
+nft 'add table inet t; add chain inet t i { type filter hook input priority 0; policy drop; }
+     add rule inet t i iif lo accept'
+'''
+
+[[case]]
+name = "nft-netdev-ingress-drop"
+apply = "nft 'add table netdev t; add chain netdev t i { type filter hook ingress device eth0 priority 0; policy drop; }'"
+
+[[case]]
+name = "nft-netdev-egress-drop"
+apply = "nft 'add table netdev t; add chain netdev t e { type filter hook egress device eth0 priority 0; policy drop; }'"
+
+[[case]]
+name = "tc-netem-loss"
+apply = "tc qdisc add dev eth0 root netem loss 100%"
+
+[[case]]
+name = "tc-ingress-drop"
+apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 ingress matchall action drop"
+
+[[case]]
+name = "tc-egress-drop"
+apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 egress matchall action drop"
+
+[[case]]
+name = "mtu-1280"
+apply = "ip link set eth0 mtu 1280"
+host_survives = true
+
+[[case]]
+name = "nft-output-drop-loopback"
+apply = "nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }'"
+known = "the loopback hop to sukima's listener passes the host's firewall"
+
+[[case]]
+name = "link-down"
+apply = "ip link set eth0 down"
+known = "sukima shares the host's link"
