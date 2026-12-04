@@ -1,7 +1,9 @@
 //! sukima's own TCP/IP stack: smoltcp on the AF_XDP device. [`Stack::drive`]
-//! runs it; TCP connections and DNS queries live in the submodules.
+//! runs it; the attachment to the interface, TCP connections and DNS queries
+//! live in the submodules.
 
 mod dns;
+mod link;
 mod tcp;
 
 use std::{
@@ -9,13 +11,13 @@ use std::{
     future::poll_fn,
     hash::{BuildHasher as _, RandomState},
     io,
+    net::Ipv4Addr,
     pin::pin,
     rc::Rc,
     task::{Poll, Waker},
     time::{self as std_time, Duration},
 };
 
-use anyhow::Context as _;
 use compio::{runtime::fd::PollFd, time};
 use futures_util::{FutureExt as _, future, select};
 use smoltcp::{
@@ -23,10 +25,10 @@ use smoltcp::{
     time::Instant,
     wire::IpCidr,
 };
-use tracing::info;
 
+use self::link::{Events, Link};
 pub use self::tcp::TcpStream;
-use crate::{config::Config, xdp, xsk::Device};
+use crate::{config::Config, xsk::Detached};
 
 /// Handle to the stack, shared by the driver and every stream on the single
 /// runtime thread.
@@ -41,30 +43,13 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// Attaches the XDP program to the configured interface and opens the
-    /// stack on AF_XDP sockets of all its receive queues. The program
-    /// detaches when dropped.
-    pub fn start(config: &Config) -> anyhow::Result<(Self, xdp::Program)> {
-        let mut program = xdp::Program::attach(&config.interface, config.address.address())?;
-        let device = Device::open(&config.interface)
-            .with_context(|| format!("open AF_XDP sockets on {}", config.interface))?;
-        for (queue, fd) in device.sockets() {
-            program.register(queue, fd)?;
-        }
-        info!(
-            "{} on {} ({})",
-            config.address,
-            config.interface,
-            device.mac()
-        );
-        Ok((Self::new(device, config), program))
-    }
-
-    fn new(mut device: Device, config: &Config) -> Self {
+    /// Attaches sukima to the configured interface and opens the stack on it.
+    pub fn start(config: &Config) -> anyhow::Result<Self> {
+        let mut link = Link::attach(&config.interface, config.address.address())?;
         let seed = RandomState::new().hash_one(());
-        let mut iface_config = IfaceConfig::new(device.mac().into());
+        let mut iface_config = IfaceConfig::new(link.device.mac().into());
         iface_config.random_seed = seed;
-        let mut iface = Interface::new(iface_config, &mut device, Instant::ZERO);
+        let mut iface = Interface::new(iface_config, &mut link.device, Instant::ZERO);
         iface.update_ip_addrs(|addrs| {
             addrs
                 .push(IpCidr::Ipv4(config.address))
@@ -77,10 +62,13 @@ impl Stack {
 
         let mut sockets = SocketSet::new(vec![]);
         let dns = sockets.add(dns::socket(&config.dns));
-        Self {
+        Ok(Self {
             state: Rc::new(RefCell::new(State {
                 iface,
-                device,
+                interface: config.interface.clone(),
+                address: config.address.address(),
+                link: Some(link),
+                detached: Detached::default(),
                 sockets,
                 dns,
                 closing: vec![],
@@ -88,33 +76,63 @@ impl Stack {
                 epoch: std_time::Instant::now(),
             })),
             kick: Rc::default(),
-        }
+        })
     }
 
     /// Runs the stack: processes frames whenever an AF_XDP socket is readable,
-    /// a stream kicks it, or a smoltcp timer expires. Returns only on error.
+    /// a stream kicks it, or a smoltcp timer expires, and keeps the attachment
+    /// in line with the interface. Returns only on error.
     pub async fn drive(&self) -> io::Result<()> {
-        // PollFd owns what it polls, so it gets duplicates of the sockets.
-        let sockets = self
-            .state
-            .borrow()
-            .device
-            .sockets()
-            .map(|(_, fd)| fd.try_clone_to_owned().and_then(PollFd::new))
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut events = Events::open()?;
         loop {
-            let delay = self.poll();
-            let timer = async {
-                match delay {
-                    Some(delay) => time::sleep(delay).await,
-                    None => future::pending().await,
+            // PollFd owns what it polls, so it gets duplicates of the sockets.
+            let sockets = match &self.state.borrow().link {
+                Some(link) => link
+                    .device
+                    .sockets()
+                    .map(|(_, fd)| fd.try_clone_to_owned().and_then(PollFd::new))
+                    .collect::<io::Result<Vec<_>>>()?,
+                None => vec![],
+            };
+            let seen = loop {
+                let delay = self.poll();
+                let timer = async {
+                    match delay {
+                        Some(delay) => time::sleep(delay).await,
+                        None => future::pending().await,
+                    }
+                };
+                let frames = async {
+                    if sockets.is_empty() {
+                        future::pending().await
+                    } else {
+                        future::select_all(sockets.iter().map(|s| Box::pin(s.read_ready())))
+                            .await
+                            .0
+                    }
+                };
+                let mut is_notified = false;
+                select! {
+                    ready = pin!(frames.fuse()) => ready?,
+                    () = pin!(self.kicked().fuse()) => {}
+                    () = pin!(timer.fuse()) => {}
+                    ready = pin!(events.ready().fuse()) => {
+                        ready?;
+                        is_notified = true;
+                    }
+                }
+                if is_notified {
+                    let state = self.state.borrow();
+                    let ifindex = state.link.as_ref().map(|link| link.ifindex);
+                    let seen = events.drain(&state.interface, ifindex)?;
+                    if seen.is_touched {
+                        break seen;
+                    }
                 }
             };
-            select! {
-                (ready, ..) = future::select_all(sockets.iter().map(|s| Box::pin(s.read_ready()))).fuse() => ready?,
-                () = pin!(self.kicked().fuse()) => {}
-                () = pin!(timer.fuse()) => {}
-            }
+            // The duplicates would keep the old sockets bound to their queues.
+            drop(sockets);
+            self.reconcile(seen);
         }
     }
 
@@ -124,7 +142,12 @@ impl Stack {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         let now = Instant::from_micros(state.epoch.elapsed().as_micros() as i64);
-        state.iface.poll(now, &mut state.device, &mut state.sockets);
+        match &mut state.link {
+            Some(link) => state.iface.poll(now, &mut link.device, &mut state.sockets),
+            None => state
+                .iface
+                .poll(now, &mut state.detached, &mut state.sockets),
+        };
         tcp::reap(state);
         state.iface.poll_delay(now, &state.sockets).map(Into::into)
     }
@@ -153,7 +176,14 @@ impl Stack {
 
 struct State {
     iface: Interface,
-    device: Device,
+    /// Interface sukima attaches to, by name, so that a replacement is found.
+    interface: String,
+    /// sukima's own address, which the XDP program steals frames for.
+    address: Ipv4Addr,
+    /// None while the interface is gone or attaching to it failed.
+    link: Option<Link>,
+    /// Device the stack runs on while there is no link.
+    detached: Detached,
     sockets: SocketSet<'static>,
     dns: SocketHandle,
     /// Sockets closed by their stream, removed once the connection is gone.

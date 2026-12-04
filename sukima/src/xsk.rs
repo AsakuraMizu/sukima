@@ -55,16 +55,8 @@ pub struct Device {
 impl Device {
     /// Opens a copy-mode socket on each receive queue of `interface`.
     pub fn open(interface: &str) -> io::Result<Self> {
-        let mac = std::fs::read_to_string(format!("/sys/class/net/{interface}/address"))?
-            .trim()
-            .parse()
-            .map_err(|()| io::Error::other(format!("{interface} has no Ethernet address")))?;
-        let queues = std::fs::read_dir(format!("/sys/class/net/{interface}/queues"))?
-            .filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("rx-"))
-            })
-            .count() as u32;
+        let mac = read_mac(interface)?;
+        let queues = count_queues(interface)?;
         let name = CString::new(interface).map_err(io::Error::other)?;
         let mut multi_buffer = true;
         let mut tx = None;
@@ -123,6 +115,25 @@ impl Device {
     }
 }
 
+/// Reads the Ethernet address of `interface`.
+pub fn read_mac(interface: &str) -> io::Result<EthernetAddress> {
+    std::fs::read_to_string(format!("/sys/class/net/{interface}/address"))?
+        .trim()
+        .parse()
+        .map_err(|()| io::Error::other(format!("{interface} has no Ethernet address")))
+}
+
+/// Counts the receive queues of `interface`.
+pub fn count_queues(interface: &str) -> io::Result<u32> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(format!("/sys/class/net/{interface}/queues"))? {
+        if entry?.file_name().to_string_lossy().starts_with("rx-") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 impl phy::Device for Device {
     type RxToken<'a> = RxToken<'a>;
     type TxToken<'a> = TxToken<'a>;
@@ -162,18 +173,71 @@ impl phy::Device for Device {
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = MTU;
-        // TCP and UDP checksums of received frames are not verified. Frames
-        // from a sender on the same machine (veth, a hypervisor's virtio) and
-        // frames merged by GRO carry only the pseudo-header checksum, which
-        // the kernel would have marked as such, but AF_XDP passes on only the
-        // bytes. The IP header checksum is still verified.
-        caps.checksum.tcp = Checksum::Tx;
-        caps.checksum.udp = Checksum::Tx;
-        caps
+        capabilities()
     }
+}
+
+/// Stands in for the device while the interface is gone: nothing arrives, and
+/// what is sent is lost as on a dead link, so smoltcp's timers keep running.
+pub struct Detached {
+    spare: Vec<u8>,
+}
+
+impl Default for Detached {
+    fn default() -> Self {
+        Self {
+            spare: vec![0; MTU],
+        }
+    }
+}
+
+impl phy::Device for Detached {
+    type RxToken<'a> = NoFrame;
+    type TxToken<'a> = Lost<'a>;
+
+    fn receive(&mut self, _: Instant) -> Option<(NoFrame, Lost<'_>)> {
+        None
+    }
+
+    fn transmit(&mut self, _: Instant) -> Option<Lost<'_>> {
+        Some(Lost(&mut self.spare))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        capabilities()
+    }
+}
+
+/// The receive token of [`Detached`], which never receives.
+pub enum NoFrame {}
+
+impl phy::RxToken for NoFrame {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, _: F) -> R {
+        match self {}
+    }
+}
+
+/// A transmit token whose frame goes nowhere.
+pub struct Lost<'a>(&'a mut [u8]);
+
+impl phy::TxToken for Lost<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        f(&mut self.0[..len])
+    }
+}
+
+fn capabilities() -> DeviceCapabilities {
+    let mut caps = DeviceCapabilities::default();
+    caps.medium = Medium::Ethernet;
+    caps.max_transmission_unit = MTU;
+    // TCP and UDP checksums of received frames are not verified. Frames from
+    // a sender on the same machine (veth, a hypervisor's virtio) and frames
+    // merged by GRO carry only the pseudo-header checksum, which the kernel
+    // would have marked as such, but AF_XDP passes on only the bytes. The IP
+    // header checksum is still verified.
+    caps.checksum.tcp = Checksum::Tx;
+    caps.checksum.udp = Checksum::Tx;
+    caps
 }
 
 pub struct RxToken<'a>(Rx<'a>);

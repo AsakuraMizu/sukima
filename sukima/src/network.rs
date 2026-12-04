@@ -18,16 +18,14 @@ use compio::{
 use crate::{
     config::{self, Config},
     stack::{self, Stack},
-    xdp,
 };
 
 pub struct Network {
     hosts: HashMap<String, Ipv4Addr>,
     resolver: Resolver,
     transport: Transport,
-    /// sukima's stack and the XDP program feeding it, when the resolver or the
-    /// transport uses them.
-    sukima: Option<(Stack, xdp::Program)>,
+    /// sukima's stack, when the resolver or the transport uses it.
+    sukima: Option<Stack>,
 }
 
 impl Network {
@@ -38,10 +36,7 @@ impl Network {
             || config.transport == config::Transport::Sukima)
             .then(|| Stack::start(config))
             .transpose()?;
-        let stack = || {
-            let (stack, _) = sukima.as_ref().expect("started above when used");
-            stack.clone()
-        };
+        let stack = || sukima.clone().expect("started above when used");
         Ok(Self {
             hosts: config.hosts.clone(),
             resolver: match config.resolver {
@@ -59,7 +54,7 @@ impl Network {
     /// Runs sukima's stack if the network uses it. Returns only on error.
     pub async fn drive(&self) -> io::Result<()> {
         match &self.sukima {
-            Some((stack, _)) => stack.drive().await,
+            Some(stack) => stack.drive().await,
             None => future::pending().await,
         }
     }
