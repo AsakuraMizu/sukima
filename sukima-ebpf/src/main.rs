@@ -1,3 +1,6 @@
+//! The XDP program: steals the frames addressed to sukima into its AF_XDP
+//! sockets and passes everything else to the kernel.
+
 #![no_std]
 #![no_main]
 
@@ -15,10 +18,14 @@ static ADDRESS: Global<[u8; 4]> = Global::new([0; 4]);
 
 /// AF_XDP sockets indexed by receive queue.
 #[map]
-static SOCKETS: XskMap = XskMap::with_max_entries(256, 0);
+static SOCKETS: XskMap = XskMap::with_max_entries(MAX_QUEUES, 0);
 
+/// Receive queues sukima can serve.
+const MAX_QUEUES: u32 = 256;
 const ETH_P_IP: [u8; 2] = 0x0800u16.to_be_bytes();
 const ETH_P_ARP: [u8; 2] = 0x0806u16.to_be_bytes();
+/// Offset of the EtherType in the Ethernet header.
+const ETH_TYPE: usize = 12;
 /// Ethernet header (14) + offset of the IPv4 destination address (16).
 const IPV4_DST: usize = 30;
 /// Ethernet header (14) + offset of the ARP target protocol address for
@@ -29,7 +36,7 @@ const ARP_TPA: usize = 38;
 /// else to the kernel.
 #[xdp]
 pub fn sukima(ctx: XdpContext) -> u32 {
-    let target = match load::<2>(&ctx, 12) {
+    let target = match load::<2>(&ctx, ETH_TYPE) {
         Some(ETH_P_IP) => load::<4>(&ctx, IPV4_DST),
         Some(ETH_P_ARP) => load::<4>(&ctx, ARP_TPA),
         _ => None,

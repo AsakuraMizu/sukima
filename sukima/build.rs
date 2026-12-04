@@ -1,3 +1,5 @@
+//! Builds the XDP program in sukima-ebpf for embedding into sukima.
+
 use anyhow::{Context as _, anyhow};
 // Built separately below; the dependency only makes cargo rebuild when it
 // changes.

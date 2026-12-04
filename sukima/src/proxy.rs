@@ -16,8 +16,13 @@ use crate::{config::Upstream, network::Network};
 
 type Body = Either<Incoming, Full<Bytes>>;
 
-pub async fn serve(listen: SocketAddr, upstream: Upstream, network: Network) -> anyhow::Result<()> {
-    let (upstream, network) = (Rc::new(upstream), Rc::new(network));
+/// Serves the reverse proxy on `listen` until accepting fails.
+pub async fn serve(
+    listen: SocketAddr,
+    upstream: Upstream,
+    network: Rc<Network>,
+) -> anyhow::Result<()> {
+    let upstream = Rc::new(upstream);
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("listen on {listen}"))?;
@@ -39,7 +44,8 @@ pub async fn serve(listen: SocketAddr, upstream: Upstream, network: Network) -> 
     }
 }
 
-/// Answers with 502 and the reason when the upstream cannot be reached.
+/// Forwards `req` to the upstream, answering 502 with the reason when the
+/// upstream cannot be reached.
 async fn forward(
     network: Rc<Network>,
     upstream: Rc<Upstream>,

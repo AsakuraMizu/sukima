@@ -1,7 +1,7 @@
 //! TCP connections over the stack: opening them, their byte streams, and
 //! removing them once closed.
 
-use std::{future::poll_fn, io, net::SocketAddrV4, rc::Rc, task::Poll};
+use std::{future::poll_fn, io, net::SocketAddrV4, ops::RangeInclusive, rc::Rc, task::Poll};
 
 use compio::{
     buf::{BufResult, IoBuf, IoBufMut},
@@ -9,35 +9,42 @@ use compio::{
 };
 use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration};
 
-use super::{Net, Stack};
+use super::{Stack, State};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a closed connection may linger in FIN states before it is aborted.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
-const BUFFER: usize = 64 * 1024;
+const BUFFER_SIZE: usize = 64 * 1024;
+/// Local ports of outbound connections: the dynamic port range of RFC 6335.
+const PORTS: RangeInclusive<u16> = 49152..=65535;
 
-impl Net {
+impl Stack {
+    /// Opens a TCP connection to `addr`.
     pub async fn connect(&self, addr: SocketAddrV4) -> io::Result<TcpStream> {
         let handle = {
-            let mut stack = self.stack.borrow_mut();
-            let stack = &mut *stack;
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
             let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; BUFFER]),
-                tcp::SocketBuffer::new(vec![0; BUFFER]),
+                tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+                tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
             );
             socket.set_timeout(Some(CONNECT_TIMEOUT));
-            let local = stack.next_port;
-            stack.next_port = if local == u16::MAX { 49152 } else { local + 1 };
+            let local = state.next_port;
+            state.next_port = if local == *PORTS.end() {
+                *PORTS.start()
+            } else {
+                local + 1
+            };
             socket
-                .connect(stack.iface.context(), addr, local)
+                .connect(state.iface.context(), addr, local)
                 .map_err(io::Error::other)?;
-            stack.sockets.add(socket)
+            state.sockets.add(socket)
         };
         self.kick();
         let start = std::time::Instant::now();
         // Dropping the stream on failure closes the socket.
         let stream = TcpStream(Rc::new(Socket {
-            net: self.clone(),
+            stack: self.clone(),
             handle,
         }));
         poll_fn(|cx| {
@@ -70,38 +77,9 @@ impl Net {
     }
 }
 
-/// Removes closed sockets whose connection is gone, and resets those that keep
-/// receiving data nobody will read.
-pub(super) fn reap(stack: &mut Stack) {
-    stack.closing.retain(|&handle| {
-        let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
-        let gone = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-        if gone {
-            stack.sockets.remove(handle);
-        } else if socket.recv_queue() > 0 {
-            // The reset goes out on the next poll, and the socket is removed
-            // after it.
-            socket.abort();
-        }
-        !gone
-    });
-}
-
 /// A connection over the stack. Its halves share the socket, which is closed
 /// once both are dropped; shutting down the write half sends FIN.
 pub struct TcpStream(Rc<Socket>);
-
-struct Socket {
-    net: Net,
-    handle: SocketHandle,
-}
-
-impl Socket {
-    fn with<R>(&self, f: impl FnOnce(&mut tcp::Socket<'static>) -> R) -> R {
-        let mut stack = self.net.stack.borrow_mut();
-        f(stack.sockets.get_mut(self.handle))
-    }
-}
 
 impl AsyncRead for TcpStream {
     async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
@@ -138,7 +116,7 @@ impl AsyncRead for TcpStream {
             unsafe { buf.set_len(n) };
             if n > 0 {
                 // Freed receive window; let the stack advertise it.
-                self.0.net.kick();
+                self.0.stack.kick();
             }
         }
         BufResult(result, buf)
@@ -170,20 +148,20 @@ impl AsyncWrite for TcpStream {
         })
         .await;
         if matches!(result, Ok(n) if n > 0) {
-            self.0.net.kick();
+            self.0.stack.kick();
         }
         BufResult(result, buf)
     }
 
-    /// Written bytes are already in the socket's buffer, which the stack sends
-    /// on its own.
+    /// Returns at once: written bytes are already in the socket's buffer,
+    /// which the stack sends on its own.
     async fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.0.with(|socket| socket.close());
-        self.0.net.kick();
+        self.0.stack.kick();
         Ok(())
     }
 }
@@ -197,13 +175,50 @@ impl Splittable for TcpStream {
     }
 }
 
+/// A socket in the stack's set, closed when dropped.
+struct Socket {
+    stack: Stack,
+    handle: SocketHandle,
+}
+
+impl Socket {
+    fn with<R>(&self, f: impl FnOnce(&mut tcp::Socket<'static>) -> R) -> R {
+        let mut state = self.stack.state.borrow_mut();
+        f(state.sockets.get_mut(self.handle))
+    }
+}
+
 impl Drop for Socket {
     fn drop(&mut self) {
         self.with(|socket| {
             socket.close();
             socket.set_timeout(Some(CLOSE_TIMEOUT));
         });
-        self.net.stack.borrow_mut().closing.push(self.handle);
-        self.net.kick();
+        self.stack.state.borrow_mut().closing.push(self.handle);
+        self.stack.kick();
     }
+}
+
+/// Returns the local port the first outbound connection uses, picked from
+/// [`PORTS`] by `seed`.
+pub(super) fn first_port(seed: u64) -> u16 {
+    let len = u64::from(PORTS.end() - PORTS.start()) + 1;
+    PORTS.start() + (seed % len) as u16
+}
+
+/// Removes closed sockets whose connection is gone, and resets those that keep
+/// receiving data nobody will read.
+pub(super) fn reap(state: &mut State) {
+    state.closing.retain(|&handle| {
+        let socket = state.sockets.get_mut::<tcp::Socket>(handle);
+        let is_gone = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
+        if is_gone {
+            state.sockets.remove(handle);
+        } else if socket.recv_queue() > 0 {
+            // The reset goes out on the next poll, and the socket is removed
+            // after it.
+            socket.abort();
+        }
+        !is_gone
+    });
 }

@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    io,
+    future, io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
@@ -17,58 +17,58 @@ use compio::{
 
 use crate::{
     config::{self, Config},
-    stack::{self, Net},
+    stack::{self, Stack},
+    xdp,
 };
 
 pub struct Network {
     hosts: HashMap<String, Ipv4Addr>,
     resolver: Resolver,
     transport: Transport,
-}
-
-enum Resolver {
-    /// The configured DNS servers, queried over sukima's stack.
-    Stack(Net),
-    /// The host's resolver.
-    System,
-}
-
-enum Transport {
-    Stack(Net),
-    /// The host's network stack.
-    Kernel,
-}
-
-/// A connection over either transport.
-pub enum Stream {
-    Stack(stack::TcpStream),
-    Kernel(kernel::TcpStream),
+    /// sukima's stack and the XDP program feeding it, when the resolver or the
+    /// transport uses them.
+    sukima: Option<(Stack, xdp::Program)>,
 }
 
 impl Network {
-    /// `net` is sukima's stack, present whenever the config uses it.
-    pub fn new(config: &Config, net: Option<&Net>) -> Self {
-        let net = || {
-            net.expect("sukima's stack runs when the config uses it")
-                .clone()
+    /// Builds the network the config describes, starting sukima's stack if
+    /// the resolver or the transport uses it.
+    pub fn new(config: &Config) -> anyhow::Result<Self> {
+        let sukima = (config.resolver == config::Resolver::Sukima
+            || config.transport == config::Transport::Sukima)
+            .then(|| Stack::start(config))
+            .transpose()?;
+        let stack = || {
+            let (stack, _) = sukima.as_ref().expect("started above when used");
+            stack.clone()
         };
-        Self {
+        Ok(Self {
             hosts: config.hosts.clone(),
             resolver: match config.resolver {
-                config::Resolver::Sukima => Resolver::Stack(net()),
+                config::Resolver::Sukima => Resolver::Sukima(stack()),
                 config::Resolver::System => Resolver::System,
             },
             transport: match config.transport {
-                config::Transport::Sukima => Transport::Stack(net()),
+                config::Transport::Sukima => Transport::Sukima(stack()),
                 config::Transport::Kernel => Transport::Kernel,
             },
+            sukima,
+        })
+    }
+
+    /// Runs sukima's stack if the network uses it. Returns only on error.
+    pub async fn drive(&self) -> io::Result<()> {
+        match &self.sukima {
+            Some((stack, _)) => stack.drive().await,
+            None => future::pending().await,
         }
     }
 
+    /// Opens a TCP connection to `port` on `host`, a name or an IPv4 address.
     pub async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
         let addr = SocketAddrV4::new(self.resolve(host).await?, port);
         match &self.transport {
-            Transport::Stack(net) => net.connect(addr).await.map(Stream::Stack),
+            Transport::Sukima(stack) => stack.connect(addr).await.map(Stream::Sukima),
             Transport::Kernel => kernel::TcpStream::connect(addr).await.map(Stream::Kernel),
         }
     }
@@ -81,7 +81,7 @@ impl Network {
             return Ok(addr);
         }
         match &self.resolver {
-            Resolver::Stack(net) => net.resolve(host).await,
+            Resolver::Sukima(stack) => stack.resolve(host).await,
             Resolver::System => (host, 0)
                 .to_socket_addrs_async()
                 .await?
@@ -94,10 +94,29 @@ impl Network {
     }
 }
 
+enum Resolver {
+    /// The configured DNS servers, queried over sukima's stack.
+    Sukima(Stack),
+    /// The host's resolver.
+    System,
+}
+
+enum Transport {
+    Sukima(Stack),
+    /// The host's network stack.
+    Kernel,
+}
+
+/// A connection over either transport.
+pub enum Stream {
+    Sukima(stack::TcpStream),
+    Kernel(kernel::TcpStream),
+}
+
 impl AsyncRead for Stream {
     async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
         match self {
-            Self::Stack(s) => s.read(buf).await,
+            Self::Sukima(s) => s.read(buf).await,
             Self::Kernel(s) => s.read(buf).await,
         }
     }
@@ -106,21 +125,21 @@ impl AsyncRead for Stream {
 impl AsyncWrite for Stream {
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
         match self {
-            Self::Stack(s) => s.write(buf).await,
+            Self::Sukima(s) => s.write(buf).await,
             Self::Kernel(s) => s.write(buf).await,
         }
     }
 
     async fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Stack(s) => s.flush().await,
+            Self::Sukima(s) => s.flush().await,
             Self::Kernel(s) => s.flush().await,
         }
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
         match self {
-            Self::Stack(s) => s.shutdown().await,
+            Self::Sukima(s) => s.shutdown().await,
             Self::Kernel(s) => s.shutdown().await,
         }
     }
@@ -132,9 +151,9 @@ impl Splittable for Stream {
 
     fn split(self) -> (Self, Self) {
         match self {
-            Self::Stack(s) => {
+            Self::Sukima(s) => {
                 let (r, w) = s.split();
-                (Self::Stack(r), Self::Stack(w))
+                (Self::Sukima(r), Self::Sukima(w))
             }
             Self::Kernel(s) => {
                 let (r, w) = s.split();

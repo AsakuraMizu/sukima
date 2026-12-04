@@ -20,6 +20,8 @@ const SUKIMA_ADDRESS: &str = "192.0.2.10/24";
 const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
 /// sukima's log in the case directory.
 pub const SUKIMA_LOG: &str = "sukima.log";
+/// How long services may take to come up.
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Topology {
     dir: PathBuf,
@@ -120,8 +122,13 @@ impl Topology {
         fs::write(
             &config,
             format!(
-                "interface = \"eth0\"\naddress = \"{SUKIMA_ADDRESS}\"\ngateway = \"192.0.2.1\"\n\
-                 dns = [\"192.0.2.1\"]\nlisten = \"{SUKIMA_LISTEN}\"\nupstream = \"http://example.com\"\n"
+                r#"interface = "eth0"
+address = "{SUKIMA_ADDRESS}"
+gateway = "192.0.2.1"
+dns = ["192.0.2.1"]
+listen = "{SUKIMA_LISTEN}"
+upstream = "http://example.com"
+"#
             ),
         )?;
         let log = self.dir.join(SUKIMA_LOG);
@@ -138,7 +145,7 @@ impl Topology {
         ready
     }
 
-    /// URL of the origin through sukima.
+    /// Returns the URL of `path` on the origin through sukima.
     pub fn sukima_url(path: &str) -> String {
         format!("http://{SUKIMA_LISTEN}{path}")
     }
@@ -163,7 +170,8 @@ impl Node {
         Ok(Self { ns })
     }
 
-    /// Per-namespace files that `ip netns exec` mounts over /etc.
+    /// Returns the directory of per-namespace files that `ip netns exec`
+    /// mounts over /etc.
     fn etc(&self) -> PathBuf {
         Path::new("/etc/netns").join(&self.ns)
     }
@@ -178,11 +186,12 @@ impl Node {
             .with_context(|| format!("run in {}: {script}", self.ns))
     }
 
-    /// Like [`Node::sh`], failing on a non-zero exit.
+    /// Runs a shell script like [`Node::sh`], failing on a non-zero exit.
     pub fn run(&self, script: &str) -> anyhow::Result<()> {
         check(self.sh(script)?, &format!("{}: {script}", self.ns))
     }
 
+    /// Starts `args` in the namespace with its output going to `log`.
     fn spawn(&self, args: &[&str], log: &Path) -> anyhow::Result<Child> {
         let log = fs::File::create(log)?;
         Command::new("ip")
@@ -222,6 +231,7 @@ fn link(id: &str, (a, a_name): (&Node, &str), (b, b_name): (&Node, &str)) -> any
     Ok(())
 }
 
+/// Fails with the command's stderr if `output` reports a failure.
 fn check(output: Output, what: &str) -> anyhow::Result<()> {
     if !output.status.success() {
         bail!(
@@ -233,8 +243,9 @@ fn check(output: Output, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Polls `ready` until it holds, failing after [`READY_TIMEOUT`].
 fn wait(what: &str, mut ready: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + READY_TIMEOUT;
     while !ready()? {
         if Instant::now() > deadline {
             bail!("timed out waiting for {what}");
@@ -244,7 +255,7 @@ fn wait(what: &str, mut ready: impl FnMut() -> anyhow::Result<bool>) -> anyhow::
     Ok(())
 }
 
-/// The last lines of a log, for reporting a failed case.
+/// Returns the last `lines` lines of a log, for reporting a failed case.
 pub fn tail(path: &Path, lines: usize) -> String {
     let text = fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().collect();

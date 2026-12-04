@@ -4,7 +4,7 @@
 use std::{
     alloc::{Layout, alloc_zeroed},
     ffi::CString,
-    io,
+    io, mem,
     num::NonZeroU32,
     os::fd::BorrowedFd,
     ptr::NonNull,
@@ -21,13 +21,7 @@ use xdpilone::{
     UmemConfig, xdp::XdpDesc,
 };
 
-const FRAME: u32 = 4096;
-/// Bind flag letting a packet larger than a frame arrive spread over several
-/// (Linux 6.6). Generic XDP sees packets after GRO, and veth passes on GSO
-/// packets whole, so packets of up to 64 KiB arrive regardless of the MSS.
-const XDP_USE_SG: u16 = 1 << 4;
-/// Descriptor option: the packet continues in the next descriptor.
-const XDP_PKT_CONTD: u32 = 1;
+const FRAME_SIZE: u32 = 4096;
 /// Size of every ring, and the number of frames each queue posts for receiving.
 /// Queue 0 has as many frames again for transmitting, so neither the fill nor
 /// the TX ring can overflow.
@@ -38,6 +32,15 @@ const RING: u32 = 256;
 /// also avoids path MTU black holes, since smoltcp ignores ICMP "fragmentation
 /// needed".
 const MTU: usize = 1280 + 14;
+/// Bind flag letting a packet larger than a frame arrive spread over several
+/// (Linux 6.6). Generic XDP sees packets after GRO, and veth passes on GSO
+/// packets whole, so packets of up to 64 KiB arrive regardless of the MSS.
+///
+/// Values from `include/uapi/linux/if_xdp.h`; see "Multi-Buffer Support" in
+/// <https://docs.kernel.org/networking/af_xdp.html>.
+const XDP_USE_SG: u16 = 1 << 4;
+/// Descriptor option: the packet continues in the next descriptor.
+const XDP_PKT_CONTD: u32 = 1;
 
 pub struct Device {
     mac: EthernetAddress,
@@ -47,24 +50,6 @@ pub struct Device {
     next: usize,
     /// A packet spread over several frames, copied together.
     packet: Vec<u8>,
-}
-
-struct Queue {
-    id: u32,
-    fill: FillQueue,
-    rx: RingRx,
-    base: NonNull<u8>,
-}
-
-/// Transmission goes through queue 0 only.
-struct Tx {
-    ring: RingTx,
-    completion: CompletionQueue,
-    base: NonNull<u8>,
-    /// Umem offsets of frames neither in the TX ring nor awaiting completion.
-    free: Vec<u64>,
-    /// Receives the frames sent while every TX frame is in use; they are lost.
-    spare: Vec<u8>,
 }
 
 impl Device {
@@ -81,22 +66,22 @@ impl Device {
             })
             .count() as u32;
         let name = CString::new(interface).map_err(io::Error::other)?;
-        let mut sg = true;
+        let mut multi_buffer = true;
         let mut tx = None;
         let queues = (0..queues)
             .map(|id| {
                 let frames = if id == 0 { 2 * RING } else { RING };
                 let base = area(frames)?;
-                let (queue, ring) = match Queue::open(&name, id, base, sg) {
+                let (queue, ring) = match Queue::open(&name, id, base, multi_buffer) {
                     // Kernels before 6.6 reject the flag.
-                    Err(e) if sg && e.kind() == io::ErrorKind::InvalidInput => {
+                    Err(e) if multi_buffer && e.kind() == io::ErrorKind::InvalidInput => {
                         warn!(
                             "{interface}: AF_XDP has no multi-buffer support (Linux < 6.6); \
                              received packets larger than a frame are dropped and left to \
                              retransmission"
                         );
-                        sg = false;
-                        Queue::open(&name, id, base, sg)?
+                        multi_buffer = false;
+                        Queue::open(&name, id, base, multi_buffer)?
                     }
                     opened => opened?,
                 };
@@ -105,7 +90,9 @@ impl Device {
                         ring,
                         completion,
                         base: queue.base,
-                        free: (RING..2 * RING).map(|i| u64::from(i * FRAME)).collect(),
+                        free: (RING..2 * RING)
+                            .map(|i| u64::from(i * FRAME_SIZE))
+                            .collect(),
                         spare: vec![0; MTU],
                     });
                 }
@@ -125,8 +112,8 @@ impl Device {
         self.mac
     }
 
-    /// The socket of each receive queue, for the XSKMAP and for readiness
-    /// polling.
+    /// Returns the socket of each receive queue, for the XSKMAP and for
+    /// readiness polling.
     pub fn sockets(&self) -> impl Iterator<Item = (u32, BorrowedFd<'_>)> {
         self.queues.iter().map(|q| {
             // SAFETY: the fd belongs to the queue's rings and stays open as
@@ -136,110 +123,6 @@ impl Device {
     }
 }
 
-/// Memory for `frames` frames. It is never freed: the kernel keeps writing
-/// received frames into it for as long as the socket lives, which is the whole
-/// process.
-fn area(frames: u32) -> io::Result<NonNull<u8>> {
-    let layout = Layout::from_size_align((frames * FRAME) as usize, FRAME as usize)
-        .map_err(io::Error::other)?;
-    // SAFETY: the layout has a non-zero size.
-    NonNull::new(unsafe { alloc_zeroed(layout) })
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
-}
-
-impl Queue {
-    /// Binds a socket to queue `id` with its frames at `base`, from [`area`].
-    /// Also returns the TX and completion rings for queue 0.
-    fn open(
-        name: &CString,
-        id: u32,
-        base: NonNull<u8>,
-        sg: bool,
-    ) -> io::Result<(Self, Option<(RingTx, CompletionQueue)>)> {
-        let frames = if id == 0 { 2 * RING } else { RING };
-        let area = NonNull::slice_from_raw_parts(base, (frames * FRAME) as usize);
-        let config = UmemConfig {
-            fill_size: RING,
-            complete_size: RING,
-            frame_size: FRAME,
-            headroom: 0,
-            flags: 0,
-        };
-        // SAFETY: the area is page aligned, as long as `frames` frames and
-        // lives forever.
-        let umem = unsafe { Umem::new(config, area) }.map_err(errno)?;
-
-        let mut info = IfInfo::invalid();
-        info.from_name(name).map_err(errno)?;
-        info.set_queue(id);
-        let socket = Socket::with_shared(&info, &umem).map_err(errno)?;
-        let (mut fill, completion) = umem.fq_cq(&socket).map_err(errno)?.into_parts();
-        let user = umem
-            .rx_tx(
-                &socket,
-                &SocketConfig {
-                    rx_size: NonZeroU32::new(RING),
-                    tx_size: if id == 0 { NonZeroU32::new(RING) } else { None },
-                    bind_flags: SocketConfig::XDP_BIND_COPY
-                        | SocketConfig::XDP_BIND_NEED_WAKEUP
-                        | if sg { XDP_USE_SG } else { 0 },
-                },
-            )
-            .map_err(errno)?;
-        let rx = user.map_rx().map_err(errno)?;
-        let tx = if id == 0 {
-            Some((user.map_tx().map_err(errno)?, completion))
-        } else {
-            None
-        };
-
-        let mut writer = fill.fill(RING);
-        writer.insert((0..RING).map(|i| u64::from(i * FRAME)));
-        writer.commit();
-        drop(writer);
-        umem.bind(&user).map_err(errno)?;
-        Ok((Self { id, fill, rx, base }, tx))
-    }
-
-    fn pop(&mut self) -> Option<XdpDesc> {
-        let mut reader = self.rx.receive(1);
-        let desc = reader.read();
-        reader.release();
-        desc
-    }
-
-    /// The bytes of a frame the kernel handed over through the RX ring.
-    fn frame(&self, desc: &XdpDesc) -> &[u8] {
-        // SAFETY: the kernel gets the frame back only through `recycle`.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.base.as_ptr().add(desc.addr as usize),
-                desc.len as usize,
-            )
-        }
-    }
-
-    /// Hands a received frame back to the kernel.
-    fn recycle(&mut self, desc: &XdpDesc) {
-        // The fill ring holds every RX frame, so there is always room.
-        let mut writer = self.fill.fill(1);
-        writer.insert_once(desc.addr - desc.addr % u64::from(FRAME));
-        writer.commit();
-    }
-}
-
-impl Tx {
-    fn reap(&mut self) {
-        let mut reader = self.completion.complete(RING);
-        self.free.extend(reader.by_ref());
-        reader.release();
-    }
-}
-
-fn errno(e: Errno) -> io::Error {
-    io::Error::from_raw_os_error(e.get_raw())
-}
-
 impl phy::Device for Device {
     type RxToken<'a> = RxToken<'a>;
     type TxToken<'a> = TxToken<'a>;
@@ -247,23 +130,24 @@ impl phy::Device for Device {
     fn receive(&mut self, _: Instant) -> Option<(RxToken<'_>, TxToken<'_>)> {
         self.tx.reap();
         let n = self.queues.len();
-        let (i, desc) = (0..n)
+        let (i, frame) = (0..n)
             .map(|k| (self.next + k) % n)
             .find_map(|i| Some((i, self.queues[i].pop()?)))?;
         self.next = i + 1;
         let queue = &mut self.queues[i];
-        let rx = if desc.options & XDP_PKT_CONTD == 0 {
-            RxToken(Rx::Frame { queue, desc })
+        let rx = if !frame.is_continued() {
+            RxToken(Rx::Frame { queue, frame })
         } else {
             self.packet.clear();
-            let mut desc = desc;
+            let mut frame = frame;
             loop {
-                self.packet.extend_from_slice(queue.frame(&desc));
-                queue.recycle(&desc);
-                if desc.options & XDP_PKT_CONTD == 0 {
+                self.packet.extend_from_slice(queue.bytes(&frame));
+                let is_last = !frame.is_continued();
+                queue.recycle(frame);
+                if is_last {
                     break;
                 }
-                desc = queue
+                frame = queue
                     .pop()
                     .expect("the kernel submits all frames of a packet at once");
             }
@@ -296,7 +180,10 @@ pub struct RxToken<'a>(Rx<'a>);
 
 enum Rx<'a> {
     /// A packet in one frame, handed back to the kernel once consumed.
-    Frame { queue: &'a mut Queue, desc: XdpDesc },
+    Frame {
+        queue: &'a mut Queue,
+        frame: Received,
+    },
     /// A packet copied together from several frames.
     Packet(&'a [u8]),
 }
@@ -304,7 +191,7 @@ enum Rx<'a> {
 impl phy::RxToken for RxToken<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         match &self.0 {
-            Rx::Frame { queue, desc } => f(queue.frame(desc)),
+            Rx::Frame { queue, frame } => f(queue.bytes(frame)),
             Rx::Packet(packet) => f(packet),
         }
     }
@@ -312,8 +199,8 @@ impl phy::RxToken for RxToken<'_> {
 
 impl Drop for RxToken<'_> {
     fn drop(&mut self) {
-        if let Rx::Frame { queue, desc } = &mut self.0 {
-            queue.recycle(desc);
+        if let Rx::Frame { queue, frame } = mem::replace(&mut self.0, Rx::Packet(&[])) {
+            queue.recycle(frame);
         }
     }
 }
@@ -353,4 +240,142 @@ impl phy::TxToken for TxToken<'_> {
         tx.ring.wake();
         result
     }
+}
+
+struct Queue {
+    id: u32,
+    fill: FillQueue,
+    rx: RingRx,
+    base: NonNull<u8>,
+}
+
+/// A frame the kernel handed over on a queue's RX ring. It stays ours until
+/// [`Queue::recycle`] consumes it, so its bytes cannot be read after the
+/// kernel may write the frame again.
+struct Received(XdpDesc);
+
+impl Received {
+    /// Returns whether the packet continues in the next frame.
+    fn is_continued(&self) -> bool {
+        self.0.options & XDP_PKT_CONTD != 0
+    }
+}
+
+impl Queue {
+    /// Binds a socket to queue `id` with its frames at `base`, from [`area`].
+    /// Also returns the TX and completion rings for queue 0.
+    fn open(
+        name: &CString,
+        id: u32,
+        base: NonNull<u8>,
+        multi_buffer: bool,
+    ) -> io::Result<(Self, Option<(RingTx, CompletionQueue)>)> {
+        let frames = if id == 0 { 2 * RING } else { RING };
+        let area = NonNull::slice_from_raw_parts(base, (frames * FRAME_SIZE) as usize);
+        let config = UmemConfig {
+            fill_size: RING,
+            complete_size: RING,
+            frame_size: FRAME_SIZE,
+            headroom: 0,
+            flags: 0,
+        };
+        // SAFETY: the area is page aligned, as long as `frames` frames and
+        // lives forever.
+        let umem = unsafe { Umem::new(config, area) }.map_err(errno)?;
+
+        let mut info = IfInfo::invalid();
+        info.from_name(name).map_err(errno)?;
+        info.set_queue(id);
+        let socket = Socket::with_shared(&info, &umem).map_err(errno)?;
+        let (mut fill, completion) = umem.fq_cq(&socket).map_err(errno)?.into_parts();
+        let user = umem
+            .rx_tx(
+                &socket,
+                &SocketConfig {
+                    rx_size: NonZeroU32::new(RING),
+                    tx_size: if id == 0 { NonZeroU32::new(RING) } else { None },
+                    bind_flags: SocketConfig::XDP_BIND_COPY
+                        | SocketConfig::XDP_BIND_NEED_WAKEUP
+                        | if multi_buffer { XDP_USE_SG } else { 0 },
+                },
+            )
+            .map_err(errno)?;
+        let rx = user.map_rx().map_err(errno)?;
+        let tx = if id == 0 {
+            Some((user.map_tx().map_err(errno)?, completion))
+        } else {
+            None
+        };
+
+        let mut writer = fill.fill(RING);
+        writer.insert((0..RING).map(|i| u64::from(i * FRAME_SIZE)));
+        writer.commit();
+        drop(writer);
+        umem.bind(&user).map_err(errno)?;
+        Ok((Self { id, fill, rx, base }, tx))
+    }
+
+    fn pop(&mut self) -> Option<Received> {
+        let mut reader = self.rx.receive(1);
+        let desc = reader.read();
+        reader.release();
+        desc.map(Received)
+    }
+
+    /// Returns the bytes of a frame received on this queue.
+    fn bytes(&self, frame: &Received) -> &[u8] {
+        // SAFETY: the kernel puts only descriptors inside this queue's area on
+        // its RX ring, and does not write a frame it handed over until
+        // `recycle` returns it on the fill ring; `recycle` consumes `frame`, so
+        // it has not happened yet.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.base.as_ptr().add(frame.0.addr as usize),
+                frame.0.len as usize,
+            )
+        }
+    }
+
+    /// Hands a received frame back to the kernel.
+    fn recycle(&mut self, frame: Received) {
+        // The fill ring holds every RX frame, so there is always room.
+        let mut writer = self.fill.fill(1);
+        writer.insert_once(frame.0.addr - frame.0.addr % u64::from(FRAME_SIZE));
+        writer.commit();
+    }
+}
+
+/// Allocates memory for `frames` frames. It is never freed: the kernel keeps
+/// writing received frames into it for as long as the socket lives, which is
+/// the whole process.
+fn area(frames: u32) -> io::Result<NonNull<u8>> {
+    let layout = Layout::from_size_align((frames * FRAME_SIZE) as usize, FRAME_SIZE as usize)
+        .map_err(io::Error::other)?;
+    // SAFETY: the layout has a non-zero size.
+    NonNull::new(unsafe { alloc_zeroed(layout) })
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
+/// Transmission goes through queue 0 only.
+struct Tx {
+    ring: RingTx,
+    completion: CompletionQueue,
+    base: NonNull<u8>,
+    /// Umem offsets of frames neither in the TX ring nor awaiting completion.
+    free: Vec<u64>,
+    /// Receives the frames sent while every TX frame is in use; they are lost.
+    spare: Vec<u8>,
+}
+
+impl Tx {
+    /// Takes back the frames whose transmission completed.
+    fn reap(&mut self) {
+        let mut reader = self.completion.complete(RING);
+        self.free.extend(reader.by_ref());
+        reader.release();
+    }
+}
+
+fn errno(e: Errno) -> io::Error {
+    io::Error::from_raw_os_error(e.get_raw())
 }

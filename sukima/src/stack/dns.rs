@@ -8,40 +8,35 @@ use smoltcp::{
     wire::{DnsQueryType, IpAddress},
 };
 
-use super::Net;
+use super::Stack;
 
-pub(super) fn socket(servers: &[Ipv4Addr]) -> dns::Socket<'static> {
-    let servers: Vec<IpAddress> = servers.iter().map(|&a| a.into()).collect();
-    dns::Socket::new(&servers, vec![])
-}
-
-impl Net {
+impl Stack {
     /// Queries the configured DNS servers for an A record of `host`.
     pub async fn resolve(&self, host: &str) -> io::Result<Ipv4Addr> {
         let handle = {
-            let mut stack = self.stack.borrow_mut();
-            let stack = &mut *stack;
-            let dns = stack.sockets.get_mut::<dns::Socket>(stack.dns);
-            dns.start_query(stack.iface.context(), host, DnsQueryType::A)
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
+            let dns = state.sockets.get_mut::<dns::Socket>(state.dns);
+            dns.start_query(state.iface.context(), host, DnsQueryType::A)
                 .map_err(|e| io::Error::other(format!("resolve {host}: {e}")))?
         };
         let mut query = Query {
-            net: self,
+            stack: self,
             handle,
-            done: false,
+            is_finished: false,
         };
         self.kick();
         let addrs = poll_fn(|cx| {
-            let mut stack = self.stack.borrow_mut();
-            let stack = &mut *stack;
-            let dns = stack.sockets.get_mut::<dns::Socket>(stack.dns);
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
+            let dns = state.sockets.get_mut::<dns::Socket>(state.dns);
             match dns.get_query_result(handle) {
                 Err(dns::GetQueryResultError::Pending) => {
                     dns.register_query_waker(handle, cx.waker());
                     Poll::Pending
                 }
                 result => {
-                    query.done = true;
+                    query.is_finished = true;
                     Poll::Ready(result)
                 }
             }
@@ -58,20 +53,26 @@ impl Net {
 /// Frees the query slot when the resolving future is dropped before the query
 /// finished.
 struct Query<'a> {
-    net: &'a Net,
+    stack: &'a Stack,
     handle: dns::QueryHandle,
-    done: bool,
+    is_finished: bool,
 }
 
 impl Drop for Query<'_> {
     fn drop(&mut self) {
-        if !self.done {
-            let mut stack = self.net.stack.borrow_mut();
-            let stack = &mut *stack;
-            stack
+        if !self.is_finished {
+            let mut state = self.stack.state.borrow_mut();
+            let state = &mut *state;
+            state
                 .sockets
-                .get_mut::<dns::Socket>(stack.dns)
+                .get_mut::<dns::Socket>(state.dns)
                 .cancel_query(self.handle);
         }
     }
+}
+
+/// Creates the stack's DNS socket, querying `servers`.
+pub(super) fn socket(servers: &[Ipv4Addr]) -> dns::Socket<'static> {
+    let servers: Vec<IpAddress> = servers.iter().map(|&a| a.into()).collect();
+    dns::Socket::new(&servers, vec![])
 }

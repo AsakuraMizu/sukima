@@ -29,6 +29,53 @@ pub struct Config {
     pub resolver: Resolver,
 }
 
+impl Config {
+    /// Reads and validates the configuration file at `path`.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let file: File =
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let address = file
+            .address
+            .parse()
+            .map_err(|()| anyhow::anyhow!("address: expected a.b.c.d/len, got {}", file.address))?;
+        if file.dns.len() > DNS_MAX_SERVER_COUNT {
+            bail!("dns: at most {DNS_MAX_SERVER_COUNT} servers are supported");
+        }
+        Ok(Self {
+            interface: file.interface,
+            address,
+            gateway: file.gateway,
+            dns: file.dns,
+            listen: file.listen,
+            upstream: Upstream::parse(&file.upstream).context("upstream")?,
+            hosts: file.hosts,
+            transport: file.transport,
+            resolver: file.resolver,
+        })
+    }
+}
+
+/// The file as written, before validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct File {
+    interface: String,
+    address: String,
+    gateway: Ipv4Addr,
+    #[serde(default)]
+    dns: Vec<Ipv4Addr>,
+    listen: SocketAddr,
+    upstream: String,
+    #[serde(default)]
+    hosts: HashMap<String, Ipv4Addr>,
+    #[serde(default)]
+    transport: Transport,
+    #[serde(default)]
+    resolver: Resolver,
+}
+
 /// What carries outbound connections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -58,51 +105,6 @@ pub struct Upstream {
     pub port: u16,
     /// Value for the rewritten `Host` header.
     pub authority: HeaderValue,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct File {
-    interface: String,
-    address: String,
-    gateway: Ipv4Addr,
-    #[serde(default)]
-    dns: Vec<Ipv4Addr>,
-    listen: SocketAddr,
-    upstream: String,
-    #[serde(default)]
-    hosts: HashMap<String, Ipv4Addr>,
-    #[serde(default)]
-    transport: Transport,
-    #[serde(default)]
-    resolver: Resolver,
-}
-
-impl Config {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let file: File =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        let address = file
-            .address
-            .parse()
-            .map_err(|()| anyhow::anyhow!("address: expected a.b.c.d/len, got {}", file.address))?;
-        if file.dns.len() > DNS_MAX_SERVER_COUNT {
-            bail!("dns: at most {DNS_MAX_SERVER_COUNT} servers are supported");
-        }
-        Ok(Self {
-            interface: file.interface,
-            address,
-            gateway: file.gateway,
-            dns: file.dns,
-            listen: file.listen,
-            upstream: Upstream::parse(&file.upstream).context("upstream")?,
-            hosts: file.hosts,
-            transport: file.transport,
-            resolver: file.resolver,
-        })
-    }
 }
 
 impl Upstream {
