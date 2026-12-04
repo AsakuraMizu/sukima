@@ -3,8 +3,8 @@
 //! untouched by the host's network configuration.
 
 mod config;
+mod ingress;
 mod network;
-mod proxy;
 mod stack;
 mod xdp;
 mod xsk;
@@ -30,6 +30,6 @@ async fn main() -> anyhow::Result<()> {
     let network = Rc::new(Network::new(&config)?);
     select! {
         r = pin!(network.drive().fuse()) => r.context("network stack"),
-        r = pin!(proxy::serve(config.listen, config.upstream, network.clone()).fuse()) => r,
+        r = pin!(ingress::serve(config.listen, config.socket, config.upstream, network.clone()).fuse()) => r,
     }
 }

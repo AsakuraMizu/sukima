@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, bail};
@@ -20,9 +20,12 @@ pub struct Config {
     pub gateway: Ipv4Addr,
     /// DNS servers sukima queries itself.
     pub dns: Vec<Ipv4Addr>,
-    /// Loopback endpoint the harness sends plain HTTP requests to.
-    pub listen: SocketAddr,
-    pub upstream: Upstream,
+    /// Loopback TCP endpoint for the harness.
+    pub listen: Option<SocketAddr>,
+    /// Unix socket endpoint for the harness.
+    pub socket: Option<PathBuf>,
+    /// Where reverse-proxied requests go.
+    pub upstream: Option<Upstream>,
     /// Static name resolution, consulted before the resolver.
     pub hosts: HashMap<String, Ipv4Addr>,
     pub experiment: Experiment,
@@ -42,13 +45,22 @@ impl Config {
         if file.dns.len() > DNS_MAX_SERVER_COUNT {
             bail!("dns: at most {DNS_MAX_SERVER_COUNT} servers are supported");
         }
+        if file.listen.is_none() && file.socket.is_none() {
+            bail!("listen, socket or both must be given");
+        }
         Ok(Self {
             interface: file.interface,
             address,
             gateway: file.gateway,
             dns: file.dns,
             listen: file.listen,
-            upstream: Upstream::parse(&file.upstream).context("upstream")?,
+            socket: file.socket,
+            upstream: file
+                .upstream
+                .as_deref()
+                .map(Upstream::parse)
+                .transpose()
+                .context("upstream")?,
             hosts: file.hosts,
             experiment: file.experiment,
         })
@@ -64,8 +76,9 @@ struct File {
     gateway: Ipv4Addr,
     #[serde(default)]
     dns: Vec<Ipv4Addr>,
-    listen: SocketAddr,
-    upstream: String,
+    listen: Option<SocketAddr>,
+    socket: Option<PathBuf>,
+    upstream: Option<String>,
     #[serde(default)]
     hosts: HashMap<String, Ipv4Addr>,
     #[serde(default)]

@@ -1,57 +1,49 @@
-//! Reverse proxy: accepts the harness's plain HTTP on the loopback endpoint
-//! and forwards each request to the upstream over the network.
+//! Reverse proxy: forwards each plain HTTP request to the configured upstream.
 
-use std::{convert::Infallible, net::SocketAddr, rc::Rc};
+use std::{convert::Infallible, rc::Rc};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
-use compio::{net::TcpListener, runtime};
+use compio::runtime;
 use cyper_core::{CompioTimer, HyperStream};
 use http::{Request, Response, StatusCode, Uri, header::HOST};
 use http_body_util::{Either, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
+use super::{Buffered, Client};
 use crate::{config::Upstream, network::Network};
 
 type Body = Either<Incoming, Full<Bytes>>;
 
-/// Serves the reverse proxy on `listen` until accepting fails.
-pub async fn serve(
-    listen: SocketAddr,
-    upstream: Upstream,
+/// Serves the HTTP requests on `stream` until the client closes it.
+pub(super) async fn serve<S: Client>(
+    stream: Buffered<S>,
+    upstream: Option<Rc<Upstream>>,
     network: Rc<Network>,
 ) -> anyhow::Result<()> {
-    let upstream = Rc::new(upstream);
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("listen on {listen}"))?;
-    info!("listening on {listen}");
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let (upstream, network) = (upstream.clone(), network.clone());
-        runtime::spawn(async move {
-            let service = service_fn(move |req| forward(network.clone(), upstream.clone(), req));
-            if let Err(e) = http1::Builder::new()
-                .timer(CompioTimer)
-                .serve_connection(HyperStream::new_plain(stream), service)
-                .await
-            {
-                debug!("client connection: {e}");
-            }
-        })
-        .detach();
-    }
+    let service = service_fn(move |req| forward(network.clone(), upstream.clone(), req));
+    http1::Builder::new()
+        .timer(CompioTimer)
+        .serve_connection(HyperStream::new_plain(stream), service)
+        .await?;
+    Ok(())
 }
 
 /// Forwards `req` to the upstream, answering 502 with the reason when the
-/// upstream cannot be reached.
+/// upstream is not configured or cannot be reached.
 async fn forward(
     network: Rc<Network>,
-    upstream: Rc<Upstream>,
+    upstream: Option<Rc<Upstream>>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
-    match send(&network, &upstream, req).await {
+    let result = match &upstream {
+        Some(upstream) => send(&network, upstream, req).await,
+        None => Err(anyhow!(
+            "no upstream is configured for reverse-proxied requests"
+        )),
+    };
+    match result {
         Ok(response) => Ok(response.map(Either::Left)),
         Err(e) => {
             warn!("{e:#}");

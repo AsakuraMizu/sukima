@@ -1242,6 +1242,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "httparse",
  "hyper",
  "libc",
  "memmap2",

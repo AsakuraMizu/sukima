@@ -6,9 +6,13 @@ gateway = "192.0.2.1"
 # DNS servers sukima queries over its own stack; at most 4.
 dns = ["192.0.2.53"]
 
-# Loopback endpoint the harness sends plain HTTP requests to, e.g. as ANTHROPIC_BASE_URL.
+# Endpoints for the harness: a loopback TCP address, a unix socket, or both. Each tells a
+# connection's protocol from its first bytes: plain HTTP with a request path goes to `upstream`
+# (for e.g. ANTHROPIC_BASE_URL); HTTP CONNECT and SOCKS5 open a tunnel to the host the client names.
 listen = "127.0.0.1:7890"
-# Where those requests are forwarded; http:// only, without a path.
+socket = "/run/sukima.sock"
+# Where reverse-proxied requests go; http:// only, without a path. Without it, such requests are
+# answered with 502.
 upstream = "http://relay.example.com:8080"
 
 # Static name resolution, consulted before the resolver.

@@ -12,6 +12,7 @@ cyper-core = "0.9.0"
 futures-util = "0.3.34"
 http = "1.5.0"
 http-body-util = "0.1.5"
+httparse = "1"
 hyper = { version = "1.13.0", features = ["client", "server", "http1"] }
 libc = "0.2"
 memmap2 = "0.9"

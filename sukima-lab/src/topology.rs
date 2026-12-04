@@ -116,9 +116,11 @@ impl Topology {
         Ok(topology)
     }
 
-    /// Starts sukima in the host and waits until it accepts requests.
+    /// Starts sukima in the host and waits until both its endpoints accept
+    /// requests: [`SUKIMA_LISTEN`] and `sukima.sock` in the case directory.
     pub fn start_sukima(&mut self, binary: &Path) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
+        let socket = self.dir.join("sukima.sock");
         fs::write(
             &config,
             format!(
@@ -127,8 +129,10 @@ address = "{SUKIMA_ADDRESS}"
 gateway = "192.0.2.1"
 dns = ["192.0.2.1"]
 listen = "{SUKIMA_LISTEN}"
+socket = "{}"
 upstream = "http://example.com"
-"#
+"#,
+                socket.display()
             ),
         )?;
         let log = self.dir.join(SUKIMA_LOG);
@@ -139,7 +143,7 @@ upstream = "http://example.com"
             if let Some(status) = child.try_wait()? {
                 bail!("sukima exited with {status}");
             }
-            Ok(fs::read_to_string(&log)?.contains("listening on"))
+            Ok(fs::read_to_string(&log)?.matches("listening on").count() == 2)
         });
         self.children.push(child);
         ready
