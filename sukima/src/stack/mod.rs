@@ -26,9 +26,12 @@ use smoltcp::{
     wire::IpCidr,
 };
 
-use self::link::{Events, Link};
+use self::link::{Events, Link, Seen};
 pub use self::tcp::TcpStream;
 use crate::{config::Config, xsk::Detached};
+
+/// How often the stack tries to attach while it has no link.
+const ATTACH_RETRY: Duration = Duration::from_millis(200);
 
 /// Handle to the stack, shared by the driver and every stream on the single
 /// runtime thread.
@@ -68,6 +71,7 @@ impl Stack {
                 interface: config.interface.clone(),
                 address: config.address.address(),
                 link: Some(link),
+                attach_error: None,
                 detached: Detached::default(),
                 sockets,
                 dns,
@@ -111,7 +115,16 @@ impl Stack {
                             .0
                     }
                 };
-                let mut is_notified = false;
+                // Without sockets there is no link: try to attach again from
+                // time to time.
+                let retry = async {
+                    if sockets.is_empty() {
+                        time::sleep(ATTACH_RETRY).await
+                    } else {
+                        future::pending().await
+                    }
+                };
+                let (mut is_notified, mut is_retry_due) = (false, false);
                 select! {
                     ready = pin!(frames.fuse()) => ready?,
                     () = pin!(self.kicked().fuse()) => {}
@@ -120,6 +133,10 @@ impl Stack {
                         ready?;
                         is_notified = true;
                     }
+                    () = pin!(retry.fuse()) => is_retry_due = true,
+                }
+                if is_retry_due {
+                    break Seen::default();
                 }
                 if is_notified {
                     let state = self.state.borrow();
@@ -130,7 +147,8 @@ impl Stack {
                     }
                 }
             };
-            // The duplicates would keep the old sockets bound to their queues.
+            // The duplicates would keep the old sockets, and the queues they
+            // are bound to, from being released.
             drop(sockets);
             self.reconcile(seen);
         }
@@ -182,6 +200,9 @@ struct State {
     address: Ipv4Addr,
     /// None while the interface is gone or attaching to it failed.
     link: Option<Link>,
+    /// Why the last attempt to attach failed, so that a repeated failure is
+    /// reported once.
+    attach_error: Option<String>,
     /// Device the stack runs on while there is no link.
     detached: Detached,
     sockets: SocketSet<'static>,

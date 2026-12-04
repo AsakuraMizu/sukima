@@ -13,7 +13,7 @@ use anyhow::Context as _;
 use compio::runtime::fd::PollFd;
 use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
 use netlink_packet_route::{
-    RouteNetlinkMessage,
+    AddressFamily, RouteNetlinkMessage,
     link::{LinkAttribute, LinkMessage},
 };
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
@@ -65,44 +65,55 @@ impl Link {
 
 impl Stack {
     /// Brings the attachment in line with the interface after `seen`: drops it
-    /// when the interface is gone, rebuilds it when the interface was deleted,
-    /// replaced or changed its queues, and follows a changed MAC address.
+    /// when the interface is gone or the device was deleted, replaced or
+    /// changed its queues, attaches when there is none, and follows a changed
+    /// MAC address.
     pub(super) fn reconcile(&self, seen: Seen) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         let interface = &state.interface;
         let ifindex = read_ifindex(interface).ok();
-        let is_stale = match (&state.link, ifindex) {
-            (None, None) => return,
+        match (&state.link, ifindex) {
+            (None, None) => {}
             (Some(_), None) => {
                 warn!("{interface} is gone");
                 state.link = None;
-                return;
             }
             (Some(link), Some(ifindex)) => {
-                seen.is_deleted
+                if seen.is_deleted
                     || ifindex != link.ifindex
                     || xsk::count_queues(interface).ok() != Some(link.queues)
+                {
+                    // The kernel releases the old sockets' queues after they
+                    // close, so attaching again waits for the drive loop's
+                    // next attempt.
+                    info!("{interface} changed; attaching again");
+                    state.link = None;
+                } else if let Ok(mac) = xsk::read_mac(interface)
+                    && state.iface.hardware_addr() != mac.into()
+                {
+                    info!("{interface} changed its address to {mac}");
+                    state.iface.set_hardware_addr(mac.into());
+                }
             }
-            (None, Some(_)) => true,
-        };
-        if !is_stale {
-            if let Ok(mac) = xsk::read_mac(interface)
-                && state.iface.hardware_addr() != mac.into()
-            {
-                info!("{interface} changed its address to {mac}");
-                state.iface.set_hardware_addr(mac.into());
-            }
-            return;
-        }
-        // The old program must detach before a new one attaches.
-        state.link = None;
-        match Link::attach(interface, state.address) {
-            Ok(link) => {
-                state.iface.set_hardware_addr(link.device.mac().into());
-                state.link = Some(link);
-            }
-            Err(e) => warn!("reattach to {interface}: {e:#}"),
+            (None, Some(_)) => match Link::attach(interface, state.address) {
+                Ok(link) => {
+                    state.iface.set_hardware_addr(link.device.mac().into());
+                    // The device may face other neighbors, the gateway among
+                    // them. Updating the addresses is the only way smoltcp
+                    // offers to flush its neighbor cache.
+                    state.iface.update_ip_addrs(|_| {});
+                    state.link = Some(link);
+                    state.attach_error = None;
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if state.attach_error.as_ref() != Some(&e) {
+                        warn!("attach to {interface}: {e}");
+                    }
+                    state.attach_error = Some(e);
+                }
+            },
         }
     }
 }
@@ -169,8 +180,11 @@ impl Events {
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) => {
                         (link, false)
                     }
+                    // Leaving a bridge also sends a deletion, of the bridge
+                    // port, with family AF_BRIDGE.
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(link)) => {
-                        (link, true)
+                        let is_device = link.header.interface_family == AddressFamily::Unspec;
+                        (link, is_device)
                     }
                     _ => continue,
                 };

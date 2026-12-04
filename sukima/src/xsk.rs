@@ -1,15 +1,9 @@
 //! AF_XDP sockets on every receive queue of an interface, exposed to smoltcp as
 //! one Ethernet device.
 
-use std::{
-    alloc::{Layout, alloc_zeroed},
-    ffi::CString,
-    io, mem,
-    num::NonZeroU32,
-    os::fd::BorrowedFd,
-    ptr::NonNull,
-};
+use std::{ffi::CString, io, mem, num::NonZeroU32, os::fd::BorrowedFd, ptr::NonNull};
 
+use memmap2::MmapMut;
 use smoltcp::{
     phy::{self, Checksum, DeviceCapabilities, Medium},
     time::Instant,
@@ -23,8 +17,9 @@ use xdpilone::{
 
 const FRAME_SIZE: u32 = 4096;
 /// Size of every ring, and the number of frames each queue posts for receiving.
-/// Queue 0 has as many frames again for transmitting, so neither the fill nor
-/// the TX ring can overflow.
+/// Queue 0 has as many frames again for transmitting, so the fill ring cannot
+/// overflow; the TX ring can still look full for a while, see
+/// [`TxToken::consume`](phy::TxToken::consume).
 const RING: u32 = 256;
 /// Ethernet frame without FCS for an IP MTU of 1280, which bounds the MSS
 /// sukima advertises. Frames above the interface MTU are dropped below XDP, so
@@ -62,9 +57,7 @@ impl Device {
         let mut tx = None;
         let queues = (0..queues)
             .map(|id| {
-                let frames = if id == 0 { 2 * RING } else { RING };
-                let base = area(frames)?;
-                let (queue, ring) = match Queue::open(&name, id, base, multi_buffer) {
+                let (queue, ring) = match Queue::open(&name, id, multi_buffer) {
                     // Kernels before 6.6 reject the flag.
                     Err(e) if multi_buffer && e.kind() == io::ErrorKind::InvalidInput => {
                         warn!(
@@ -73,7 +66,7 @@ impl Device {
                              retransmission"
                         );
                         multi_buffer = false;
-                        Queue::open(&name, id, base, multi_buffer)?
+                        Queue::open(&name, id, multi_buffer)?
                     }
                     opened => opened?,
                 };
@@ -291,15 +284,20 @@ impl phy::TxToken for TxToken<'_> {
         let frame =
             unsafe { std::slice::from_raw_parts_mut(tx.base.as_ptr().add(addr as usize), len) };
         let result = f(frame);
-        // The TX ring has a slot for every TX frame, so the insert cannot fail.
         let mut writer = tx.ring.transmit(1);
-        writer.insert_once(XdpDesc {
+        let is_queued = writer.insert_once(XdpDesc {
             addr,
             len: len as u32,
             options: 0,
         });
         writer.commit();
         drop(writer);
+        if !is_queued {
+            // The ring has a slot for every TX frame, but the kernel publishes
+            // how far it has read only once per batch of descriptors it sends,
+            // so the ring can look full right after a stall. The frame is lost.
+            tx.free.push(addr);
+        }
         // Copy mode transmits only from within sendto().
         tx.ring.wake();
         result
@@ -310,7 +308,12 @@ struct Queue {
     id: u32,
     fill: FillQueue,
     rx: RingRx,
+    /// Start of `_area`.
     base: NonNull<u8>,
+    /// The queue's frames, unmapped once the queue is dropped. The kernel pins
+    /// the pages while a socket uses them, so unmapping before it has released
+    /// a closing socket is safe.
+    _area: MmapMut,
 }
 
 /// A frame the kernel handed over on a queue's RX ring. It stays ours until
@@ -326,16 +329,16 @@ impl Received {
 }
 
 impl Queue {
-    /// Binds a socket to queue `id` with its frames at `base`, from [`area`].
-    /// Also returns the TX and completion rings for queue 0.
+    /// Binds a socket to queue `id`, on frames of its own. Also returns the TX
+    /// and completion rings for queue 0.
     fn open(
         name: &CString,
         id: u32,
-        base: NonNull<u8>,
         multi_buffer: bool,
     ) -> io::Result<(Self, Option<(RingTx, CompletionQueue)>)> {
         let frames = if id == 0 { 2 * RING } else { RING };
-        let area = NonNull::slice_from_raw_parts(base, (frames * FRAME_SIZE) as usize);
+        let mut area = MmapMut::map_anon((frames * FRAME_SIZE) as usize)?;
+        let base = NonNull::new(area.as_mut_ptr()).expect("a mapping is never at address 0");
         let config = UmemConfig {
             fill_size: RING,
             complete_size: RING,
@@ -343,9 +346,10 @@ impl Queue {
             headroom: 0,
             flags: 0,
         };
-        // SAFETY: the area is page aligned, as long as `frames` frames and
-        // lives forever.
-        let umem = unsafe { Umem::new(config, area) }.map_err(errno)?;
+        // SAFETY: the mapping is page aligned and as long as `frames` frames,
+        // and the queue keeps it for as long as it uses the socket's rings.
+        let umem = unsafe { Umem::new(config, NonNull::slice_from_raw_parts(base, area.len())) }
+            .map_err(errno)?;
 
         let mut info = IfInfo::invalid();
         info.from_name(name).map_err(errno)?;
@@ -376,7 +380,16 @@ impl Queue {
         writer.commit();
         drop(writer);
         umem.bind(&user).map_err(errno)?;
-        Ok((Self { id, fill, rx, base }, tx))
+        Ok((
+            Self {
+                id,
+                fill,
+                rx,
+                base,
+                _area: area,
+            },
+            tx,
+        ))
     }
 
     fn pop(&mut self) -> Option<Received> {
@@ -409,21 +422,11 @@ impl Queue {
     }
 }
 
-/// Allocates memory for `frames` frames. It is never freed: the kernel keeps
-/// writing received frames into it for as long as the socket lives, which is
-/// the whole process.
-fn area(frames: u32) -> io::Result<NonNull<u8>> {
-    let layout = Layout::from_size_align((frames * FRAME_SIZE) as usize, FRAME_SIZE as usize)
-        .map_err(io::Error::other)?;
-    // SAFETY: the layout has a non-zero size.
-    NonNull::new(unsafe { alloc_zeroed(layout) })
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
-}
-
 /// Transmission goes through queue 0 only.
 struct Tx {
     ring: RingTx,
     completion: CompletionQueue,
+    /// Start of queue 0's frames, which the device keeps alongside.
     base: NonNull<u8>,
     /// Umem offsets of frames neither in the TX ring nor awaiting completion.
     free: Vec<u64>,
