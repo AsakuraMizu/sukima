@@ -40,7 +40,8 @@ impl Link {
     /// Attaches the XDP program to `interface` and opens AF_XDP sockets on all
     /// its receive queues, stealing frames for `address`.
     pub(super) fn attach(interface: &str, address: Ipv4Addr) -> anyhow::Result<Self> {
-        let ifindex = read_ifindex(interface)?;
+        let ifindex =
+            read_ifindex(interface).with_context(|| format!("find interface {interface}"))?;
         let mut program = xdp::Program::attach(interface, address)?;
         let device = Device::open(interface)
             .with_context(|| format!("open AF_XDP sockets on {interface}"))?;

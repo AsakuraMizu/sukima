@@ -32,18 +32,19 @@ impl Network {
     /// Builds the network the config describes, starting sukima's stack if
     /// the resolver or the transport uses it.
     pub fn new(config: &Config) -> anyhow::Result<Self> {
-        let sukima = (config.resolver == config::Resolver::Sukima
-            || config.transport == config::Transport::Sukima)
+        let experiment = &config.experiment;
+        let sukima = (experiment.resolver == config::Resolver::Sukima
+            || experiment.transport == config::Transport::Sukima)
             .then(|| Stack::start(config))
             .transpose()?;
         let stack = || sukima.clone().expect("started above when used");
         Ok(Self {
             hosts: config.hosts.clone(),
-            resolver: match config.resolver {
+            resolver: match experiment.resolver {
                 config::Resolver::Sukima => Resolver::Sukima(stack()),
                 config::Resolver::System => Resolver::System,
             },
-            transport: match config.transport {
+            transport: match experiment.transport {
                 config::Transport::Sukima => Transport::Sukima(stack()),
                 config::Transport::Kernel => Transport::Kernel,
             },

@@ -25,8 +25,7 @@ pub struct Config {
     pub upstream: Upstream,
     /// Static name resolution, consulted before the resolver.
     pub hosts: HashMap<String, Ipv4Addr>,
-    pub transport: Transport,
-    pub resolver: Resolver,
+    pub experiment: Experiment,
 }
 
 impl Config {
@@ -51,8 +50,7 @@ impl Config {
             listen: file.listen,
             upstream: Upstream::parse(&file.upstream).context("upstream")?,
             hosts: file.hosts,
-            transport: file.transport,
-            resolver: file.resolver,
+            experiment: file.experiment,
         })
     }
 }
@@ -71,9 +69,19 @@ struct File {
     #[serde(default)]
     hosts: HashMap<String, Ipv4Addr>,
     #[serde(default)]
-    transport: Transport,
+    experiment: Experiment,
+}
+
+/// Switches that replace parts of sukima's channel with the host's own, to
+/// measure what the host's configuration does to each part. They are for
+/// evaluating sukima, not for running it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Experiment {
     #[serde(default)]
-    resolver: Resolver,
+    pub transport: Transport,
+    #[serde(default)]
+    pub resolver: Resolver,
 }
 
 /// What carries outbound connections.
