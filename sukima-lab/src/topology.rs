@@ -17,11 +17,27 @@ use anyhow::{Context as _, bail};
 
 /// sukima's own address in the host's subnet.
 const SUKIMA_ADDRESS: &str = "192.0.2.10/24";
-const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
+/// sukima's TCP endpoint in the host.
+pub const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
+/// sukima's unix socket endpoint, in the case directory.
+pub const SUKIMA_SOCKET: &str = "sukima.sock";
 /// sukima's log in the case directory.
 pub const SUKIMA_LOG: &str = "sukima.log";
 /// How long services may take to come up.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Proxy settings the container may inherit, as Docker passes on the client's.
+/// The lab's network is closed, and every request names its own proxy if it
+/// uses one.
+const PROXY_VARIABLES: [&str; 8] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
 
 pub struct Topology {
     dir: PathBuf,
@@ -109,7 +125,7 @@ impl Topology {
 
         wait("the origin to answer by name", || {
             Ok(t.host
-                .sh("curl -sf --noproxy '*' -o /dev/null -m 1 http://example.com/health")?
+                .sh("curl -sf -o /dev/null -m 1 http://example.com/health")?
                 .status
                 .success())
         })?;
@@ -117,10 +133,10 @@ impl Topology {
     }
 
     /// Starts sukima in the host and waits until both its endpoints accept
-    /// requests: [`SUKIMA_LISTEN`] and `sukima.sock` in the case directory.
+    /// requests.
     pub fn start_sukima(&mut self, binary: &Path) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
-        let socket = self.dir.join("sukima.sock");
+        let socket = self.dir.join(SUKIMA_SOCKET);
         fs::write(
             &config,
             format!(
@@ -147,11 +163,6 @@ upstream = "http://example.com"
         });
         self.children.push(child);
         ready
-    }
-
-    /// Returns the URL of `path` on the origin through sukima.
-    pub fn sukima_url(path: &str) -> String {
-        format!("http://{SUKIMA_LISTEN}{path}")
     }
 }
 
@@ -183,8 +194,8 @@ impl Node {
     /// Runs a shell script in the namespace. `ip netns exec` also gives it the
     /// namespace's /sys and /etc/netns/<ns>/resolv.conf.
     pub fn sh(&self, script: &str) -> anyhow::Result<Output> {
-        Command::new("ip")
-            .args(["netns", "exec", &self.ns, "sh", "-c", script])
+        self.exec()
+            .args(["sh", "-c", script])
             .stdin(Stdio::null())
             .output()
             .with_context(|| format!("run in {}: {script}", self.ns))
@@ -198,8 +209,7 @@ impl Node {
     /// Starts `args` in the namespace with its output going to `log`.
     fn spawn(&self, args: &[&str], log: &Path) -> anyhow::Result<Child> {
         let log = fs::File::create(log)?;
-        Command::new("ip")
-            .args(["netns", "exec", &self.ns])
+        self.exec()
             .args(args)
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())
@@ -207,6 +217,17 @@ impl Node {
             .stderr(log)
             .spawn()
             .with_context(|| format!("spawn in {}: {}", self.ns, args.join(" ")))
+    }
+
+    /// Returns a command that runs what is added to it in the namespace,
+    /// without proxy settings.
+    fn exec(&self) -> Command {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", &self.ns]);
+        for variable in PROXY_VARIABLES {
+            command.env_remove(variable);
+        }
+        command
     }
 }
 

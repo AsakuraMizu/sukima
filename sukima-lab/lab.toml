@@ -1,66 +1,98 @@
-# Each case perturbs the host's network after sukima is up, then sends a streaming model API
-# request to the origin both directly and through sukima. A case passes when the request through
-# sukima completes. The direct request checks the perturbation itself: it must fail, unless the
-# case sets direct_reachable = true; otherwise the case is invalid. The host's interface is eth0,
+# The lab runs every case in each scenario it is given, the default ones if none. Each case breaks
+# something in the host's network after sukima is up, then sends a streaming model API request to
+# the origin both directly and through sukima, the way the scenario says. A run passes when the
+# request through sukima completes. The direct request checks the case itself: it must fail, unless
+# the case sets direct_reachable = true; otherwise the run is invalid. The host's interface is eth0,
 # its address 192.0.2.2/24 and its gateway 192.0.2.1.
-#
-# known: why sukima is expected to lose the origin, a dependency it still shares with the host. The
-# case is reported as known while sukima fails it, and fails the run once sukima passes it.
 
-[[case]]
+# Scenarios: how the client reaches sukima. probe holds the curl arguments that send the request to
+# the origin through sukima; {listen} and {socket} stand for sukima's TCP and unix socket endpoints.
+# The lab runs in the default ones when given none.
+
+[[scenarios]]
+name = "reverse-tcp"
+default = true
+probe = "http://{listen}/v1/messages"
+
+[[scenarios]]
+name = "connect-tcp"
+probe = "--proxytunnel --proxy http://{listen} http://example.com/v1/messages"
+
+[[scenarios]]
+name = "socks5-tcp"
+probe = "--proxy socks5h://{listen} http://example.com/v1/messages"
+
+[[scenarios]]
+name = "reverse-unix"
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+
+[[scenarios]]
+name = "connect-unix"
+default = true
+probe = "--unix-socket {socket} --proxytunnel --proxy http://localhost http://example.com/v1/messages"
+
+[[scenarios]]
+name = "socks5-unix"
+probe = "--proxy socks5h://localhost{socket} http://example.com/v1/messages"
+
+# Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
+# host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,
+# and fails the lab once sukima passes it.
+
+[[cases]]
 name = "baseline"
 
-[[case]]
+[[cases]]
 name = "address-deleted"
 apply = "ip addr del 192.0.2.2/24 dev eth0"
 
-[[case]]
+[[cases]]
 name = "default-route-deleted"
 apply = "ip route del default"
 
-[[case]]
+[[cases]]
 name = "gateway-neighbor-poisoned"
 apply = "ip neigh replace 192.0.2.1 lladdr 02:00:00:00:00:01 dev eth0 nud permanent"
 
-[[case]]
+[[cases]]
 name = "resolver-unreachable"
 apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"
 
-[[case]]
+[[cases]]
 name = "nft-output-drop"
 apply = '''
 nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }
      add rule inet t o oif lo accept'
 '''
 
-[[case]]
+[[cases]]
 name = "nft-input-drop"
 apply = '''
 nft 'add table inet t; add chain inet t i { type filter hook input priority 0; policy drop; }
      add rule inet t i iif lo accept'
 '''
 
-[[case]]
+[[cases]]
 name = "nft-netdev-ingress-drop"
 apply = "nft 'add table netdev t; add chain netdev t i { type filter hook ingress device eth0 priority 0; policy drop; }'"
 
-[[case]]
+[[cases]]
 name = "nft-netdev-egress-drop"
 apply = "nft 'add table netdev t; add chain netdev t e { type filter hook egress device eth0 priority 0; policy drop; }'"
 
-[[case]]
+[[cases]]
 name = "tc-netem-loss"
 apply = "tc qdisc add dev eth0 root netem loss 100%"
 
-[[case]]
+[[cases]]
 name = "tc-ingress-drop"
 apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 ingress matchall action drop"
 
-[[case]]
+[[cases]]
 name = "tc-egress-drop"
 apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 egress matchall action drop"
 
-[[case]]
+[[cases]]
 name = "mtu-1280"
 apply = "ip link set eth0 mtu 1280"
 direct_reachable = true
@@ -68,7 +100,7 @@ direct_reachable = true
 # The device leaves the namespace and returns with the same index. Leaving unbinds sukima's sockets
 # (the XDP program stays on the device), so sukima has to attach again. It notices the device gone
 # before it returns.
-[[case]]
+[[cases]]
 name = "interface-moved-away-and-back"
 apply = '''
 ip netns add away-$$
@@ -80,7 +112,7 @@ ip link set eth0 up
 
 # The same with sukima stopped meanwhile: once it runs again, the device is back with the same
 # index, and only the deletion notice tells it that its sockets are unbound.
-[[case]]
+[[cases]]
 name = "interface-moved-while-frozen"
 apply = '''
 pid=$(ss -Hltnp 'sport = :7890' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
@@ -93,12 +125,16 @@ ip link set eth0 up
 kill -CONT $pid
 '''
 
-[[case]]
+[[cases]]
 name = "nft-output-drop-loopback"
 apply = "nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }'"
-known = "the loopback hop to sukima's listener passes the host's firewall"
+known = { reason = "the TCP hop to sukima's endpoint passes the host's firewall", scenarios = [
+    "reverse-tcp",
+    "connect-tcp",
+    "socks5-tcp",
+] }
 
-[[case]]
+[[cases]]
 name = "link-down"
 apply = "ip link set eth0 down"
-known = "sukima shares the host's link"
+known = { reason = "sukima shares the host's link" }

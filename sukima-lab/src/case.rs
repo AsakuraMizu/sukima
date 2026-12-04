@@ -1,17 +1,20 @@
-//! Cases: a perturbation applied to the host, and whether sukima is expected to
-//! survive it.
+//! Cases and scenarios. A case breaks something in the host's network after
+//! sukima is up, and says where sukima is expected to lose the origin; a
+//! scenario is how the client reaches sukima. The lab runs every case in each
+//! scenario it is given.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     thread,
     time::Duration,
 };
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::Topology;
+use crate::topology::{SUKIMA_LISTEN, SUKIMA_SOCKET, Topology};
 
 /// Claude Messages endpoint of the origin's model API mock.
 const MESSAGES: &str = "/v1/messages";
@@ -19,17 +22,87 @@ const MESSAGES: &str = "/v1/messages";
 /// conversation, so both directions carry full-sized segments.
 const BODY_SIZE: usize = 256 << 10;
 
-/// Reads the cases in the file at `path`.
-pub fn load(path: &Path) -> anyhow::Result<Vec<Case>> {
-    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let file: File = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-    Ok(file.case)
+/// The scenarios and cases of a lab file.
+pub struct Plan {
+    pub scenarios: Vec<Scenario>,
+    pub cases: Vec<Case>,
+}
+
+impl Plan {
+    /// Reads and checks the lab file at `path`.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let File { scenarios, cases } =
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let plan = Self { scenarios, cases };
+        plan.check()
+            .with_context(|| format!("check {}", path.display()))?;
+        Ok(plan)
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        let mut names = HashSet::new();
+        for scenario in &self.scenarios {
+            if !names.insert(scenario.name.as_str()) {
+                bail!("scenario {} is defined twice", scenario.name);
+            }
+        }
+        if !self.scenarios.iter().any(|s| s.is_default) {
+            bail!("no scenario is a default");
+        }
+        for case in &self.cases {
+            let known = case.known.as_ref().and_then(|k| k.scenarios.as_deref());
+            if let Some(name) = known
+                .unwrap_or_default()
+                .iter()
+                .find(|name| !names.contains(name.as_str()))
+            {
+                bail!("case {}: no scenario {name}", case.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the scenarios `names` asks for: the default ones if none, every
+    /// one for `all`.
+    pub fn select(&self, names: &[String]) -> anyhow::Result<Vec<&Scenario>> {
+        if names.is_empty() {
+            return Ok(self.scenarios.iter().filter(|s| s.is_default).collect());
+        }
+        if names.iter().any(|name| name == "all") {
+            return Ok(self.scenarios.iter().collect());
+        }
+        names
+            .iter()
+            .map(|name| {
+                self.scenarios
+                    .iter()
+                    .find(|s| &s.name == name)
+                    .ok_or_else(|| anyhow::anyhow!("no scenario {name}"))
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    case: Vec<Case>,
+    scenarios: Vec<Scenario>,
+    cases: Vec<Case>,
+}
+
+/// How the client reaches sukima.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub name: String,
+    /// Whether the lab runs in this scenario when given none.
+    #[serde(default, rename = "default")]
+    is_default: bool,
+    /// curl arguments that send the request to the origin through sukima.
+    /// `{listen}` and `{socket}` stand for sukima's TCP and unix socket
+    /// endpoints.
+    probe: String,
 }
 
 #[derive(Deserialize)]
@@ -38,36 +111,68 @@ pub struct Case {
     pub name: String,
     /// Shell script run in the host after sukima is up; none for a baseline.
     pub apply: Option<String>,
-    /// Whether the direct request still completes after `apply`. Most
-    /// perturbations are meant to break the host; one that does not is not
-    /// the perturbation the case means to test.
+    /// Whether the direct request still completes after `apply`. Most cases
+    /// are meant to break the host; one that does not is not the case it
+    /// means to be.
     #[serde(default)]
     pub direct_reachable: bool,
     /// Why sukima is expected to lose the origin: a dependency it still shares
     /// with the host.
-    pub known: Option<String>,
+    pub known: Option<Known>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    pub reason: String,
+    /// Scenarios the dependency affects; all if none.
+    scenarios: Option<Vec<String>>,
 }
 
 impl Case {
-    /// Builds a fresh topology under `prefix`, starts sukima, applies the
-    /// perturbation and sends a model API request over both paths.
-    pub fn run(&self, prefix: &str, env: &Env) -> anyhow::Result<Paths<Probe>> {
+    /// Returns why sukima is expected to lose the origin in `scenario`, if it
+    /// is.
+    pub fn known_in(&self, scenario: &Scenario) -> Option<&str> {
+        let known = self.known.as_ref()?;
+        match &known.scenarios {
+            Some(list) if !list.contains(&scenario.name) => None,
+            _ => Some(&known.reason),
+        }
+    }
+
+    /// Returns whether the direct request should complete.
+    pub fn expects_direct(&self) -> bool {
+        self.apply.is_none() || self.direct_reachable
+    }
+
+    /// Builds a fresh topology under `prefix`, starts sukima, applies the case
+    /// and sends a model API request directly and as `scenario` says.
+    pub fn run(
+        &self,
+        scenario: &Scenario,
+        prefix: &str,
+        env: &Env,
+    ) -> anyhow::Result<Paths<Probe>> {
         let dir = env.dir(prefix);
         fs::create_dir_all(&dir)?;
         let fixtures = dir.join("fixtures.json");
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
+        let sukima_probe = scenario
+            .probe
+            .replace("{listen}", SUKIMA_LISTEN)
+            .replace("{socket}", &dir.join(SUKIMA_SOCKET).display().to_string());
 
         let mut topology = Topology::build(prefix, dir, &fixtures)?;
         topology.start_sukima(&env.sukima)?;
         if let Some(script) = &self.apply {
             topology.host.run(script).context("apply")?;
         }
-        let probe = |url: String| -> anyhow::Result<Probe> {
+        let probe = |target: &str| -> anyhow::Result<Probe> {
             let script = format!(
-                "curl -sSf --noproxy '*' -m {} -H 'content-type: application/json' -H \
-                 'anthropic-version: 2023-06-01' --data-binary @{} {url}",
+                "curl -sSf -m {} -H 'content-type: application/json' -H 'anthropic-version: \
+                 2023-06-01' --data-binary @{} {target}",
                 env.timeout.as_secs_f64(),
                 request.display()
             );
@@ -83,18 +188,13 @@ impl Case {
             })
         };
         thread::scope(|s| {
-            let direct = s.spawn(|| probe(format!("http://example.com{MESSAGES}")));
-            let sukima = probe(Topology::sukima_url(MESSAGES))?;
+            let direct = s.spawn(|| probe(&format!("http://example.com{MESSAGES}")));
+            let sukima = probe(&sukima_probe)?;
             Ok(Paths {
                 direct: direct.join().expect("probe thread")?,
                 sukima,
             })
         })
-    }
-
-    /// Returns whether the direct request should complete.
-    pub fn expects_direct(&self) -> bool {
-        self.apply.is_none() || self.direct_reachable
     }
 }
 
@@ -103,7 +203,7 @@ impl Case {
 pub struct Paths<T> {
     /// The host's own network stack, as any program on the host would use it.
     pub direct: T,
-    /// Through sukima's loopback endpoint.
+    /// Through sukima.
     pub sukima: T,
 }
 
@@ -120,8 +220,8 @@ pub struct Env {
 }
 
 impl Env {
-    /// Returns the config and log directory of the case run under `prefix`,
-    /// kept after the run.
+    /// Returns the config and log directory of the run under `prefix`, kept
+    /// after the run.
     pub fn dir(&self, prefix: &str) -> PathBuf {
         self.work.join(prefix)
     }

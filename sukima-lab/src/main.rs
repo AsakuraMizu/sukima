@@ -1,6 +1,6 @@
-//! sukima-lab: runs perturbation cases against sukima, each in a fresh set of
-//! network namespaces. Meant to run as root inside a disposable container (see
-//! run.sh).
+//! sukima-lab: runs cases against sukima in each scenario they name, each run
+//! in a fresh set of network namespaces. Meant to run as root inside a
+//! disposable container (see run.sh).
 
 mod case;
 mod topology;
@@ -21,25 +21,29 @@ use anyhow::{Context as _, bail};
 use clap::Parser;
 use serde::{Serialize, Serializer};
 
-use crate::case::{Case, Env, Paths, Probe};
+use crate::case::{Case, Env, Paths, Plan, Probe, Scenario};
 
 #[derive(Parser)]
 struct Args {
-    /// Case files.
-    #[arg(default_value = "sukima-lab/cases.toml")]
-    cases: Vec<PathBuf>,
+    /// Lab file with the scenarios and cases.
+    #[arg(default_value = "sukima-lab/lab.toml")]
+    file: PathBuf,
+    /// Run in this scenario, or in every one for `all`; may be repeated. The
+    /// default scenarios if not given.
+    #[arg(long)]
+    scenario: Vec<String>,
     /// Only run cases whose name contains this.
     #[arg(long)]
     filter: Option<String>,
-    /// Cases run at once.
-    #[arg(short, long, default_value_t = 8)]
+    /// Runs at once.
+    #[arg(short, long, default_value_t = 16)]
     jobs: usize,
     /// Seconds a request may take before it counts as failed.
     #[arg(long = "timeout", default_value_t = 3)]
     timeout_secs: u64,
 }
 
-/// Parent of each case's config and log directory and of the results file,
+/// Parent of each run's config and log directory and of the results file,
 /// relative to the repository. run.sh hands it to the repository's owner.
 const WORK: &str = "target/sukima-lab";
 /// The results as JSON, in `WORK`.
@@ -47,16 +51,24 @@ const RESULTS: &str = "results.json";
 
 fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
-    let mut cases = vec![];
-    for path in &args.cases {
-        cases.extend(case::load(path)?);
-    }
-    if let Some(filter) = &args.filter {
-        cases.retain(|c| c.name.contains(filter.as_str()));
-    }
+    let plan = Plan::load(&args.file)?;
+    let scenarios = plan.select(&args.scenario)?;
+    let cases: Vec<&Case> = plan
+        .cases
+        .iter()
+        .filter(|case| {
+            args.filter
+                .as_ref()
+                .is_none_or(|f| case.name.contains(f.as_str()))
+        })
+        .collect();
     if cases.is_empty() {
-        bail!("no cases to run");
+        bail!("no cases match");
     }
+    let runs: Vec<(&Case, &Scenario)> = cases
+        .iter()
+        .flat_map(|&case| scenarios.iter().map(move |&scenario| (case, scenario)))
+        .collect();
 
     let env = Env {
         sukima: std::env::current_exe()?.with_file_name("sukima"),
@@ -69,13 +81,16 @@ fn main() -> anyhow::Result<ExitCode> {
         _ => {}
     }
     let jobs = args.jobs.max(1);
+    let names: Vec<&str> = scenarios.iter().map(|s| s.name.as_str()).collect();
     println!(
-        "running {} cases, {jobs} at a time; logs and {RESULTS} in {WORK}",
-        cases.len()
+        "running {} cases in {}, {} runs, {jobs} at a time; logs and {RESULTS} in {WORK}",
+        cases.len(),
+        names.join(", "),
+        runs.len(),
     );
-    let table = Table::new(&cases);
+    let table = Table::new(&runs, scenarios.len() > 1);
     table.header();
-    let reports = run_all(&cases, &env, jobs, |done, report| table.row(done, report));
+    let reports = run_all(&runs, &env, jobs, |done, report| table.row(done, report));
     let results = env.work.join(RESULTS);
     fs::write(&results, serde_json::to_vec_pretty(&reports)?)
         .with_context(|| format!("write {}", results.display()))?;
@@ -87,11 +102,12 @@ fn main() -> anyhow::Result<ExitCode> {
         .collect();
     for &(i, report) in &unexpected {
         println!();
-        print_details(&cases[i], report, &Path::new(WORK).join(prefix(i)));
+        let (case, scenario) = runs[i];
+        print_details(case, scenario, report, &Path::new(WORK).join(prefix(i)));
     }
     println!();
     println!(
-        "{} cases, {} not as expected",
+        "{} runs, {} not as expected",
         reports.len(),
         unexpected.len()
     );
@@ -102,16 +118,16 @@ fn main() -> anyhow::Result<ExitCode> {
     })
 }
 
-/// Runs the cases on `jobs` threads, calling `on_done` with the number of
-/// cases done so far as each finishes, and returns the reports in case order.
+/// Runs on `jobs` threads, calling `on_done` with the number of runs done so
+/// far as each finishes, and returns the reports in run order.
 fn run_all<'a>(
-    cases: &'a [Case],
+    runs: &[(&'a Case, &'a Scenario)],
     env: &Env,
     jobs: usize,
     mut on_done: impl FnMut(usize, &Report),
 ) -> Vec<Report<'a>> {
     let next = AtomicUsize::new(0);
-    let mut reports: Vec<Option<Report>> = (0..cases.len()).map(|_| None).collect();
+    let mut reports: Vec<Option<Report>> = (0..runs.len()).map(|_| None).collect();
     thread::scope(|s| {
         let (done_tx, done_rx) = mpsc::channel();
         for _ in 0..jobs {
@@ -119,8 +135,10 @@ fn run_all<'a>(
             s.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(case) = cases.get(i) else { break };
-                    let result = case.run(&prefix(i), env);
+                    let Some((case, scenario)) = runs.get(i) else {
+                        break;
+                    };
+                    let result = case.run(scenario, &prefix(i), env);
                     done_tx
                         .send((i, result))
                         .expect("the receiver outlives the workers");
@@ -129,20 +147,21 @@ fn run_all<'a>(
         }
         drop(done_tx);
         for (done, (i, result)) in done_rx.iter().enumerate() {
-            let report = Report::new(&cases[i], result);
+            let (case, scenario) = runs[i];
+            let report = Report::new(case, scenario, result);
             on_done(done + 1, &report);
             reports[i] = Some(report);
         }
     });
     reports
         .into_iter()
-        .map(|r| r.expect("every case ran"))
+        .map(|r| r.expect("every run finished"))
         .collect()
 }
 
-/// Prints why a case did not go as expected, with the end of its sukima log.
-fn print_details(case: &Case, report: &Report, dir: &Path) {
-    println!("{}: {}", report.name, report.verdict);
+/// Prints why a run did not go as expected, with the end of its sukima log.
+fn print_details(case: &Case, scenario: &Scenario, report: &Report, dir: &Path) {
+    println!("{} in {}: {}", report.case, report.scenario, report.verdict);
     if let Some(error) = &report.error {
         println!("  error: {error}");
     }
@@ -161,7 +180,7 @@ fn print_details(case: &Case, report: &Report, dir: &Path) {
                 },
             ),
             Verdict::Fixed => {
-                let known = case.known.as_deref().unwrap_or_default();
+                let known = case.known_in(scenario).unwrap_or_default();
                 println!("  sukima completed despite the known reason: {known}");
             }
             _ => {
@@ -178,45 +197,52 @@ fn print_details(case: &Case, report: &Report, dir: &Path) {
     println!("  logs: {}", dir.display());
 }
 
-/// Returns the namespace and directory prefix of the `i`th case.
+/// Returns the namespace and directory prefix of the `i`th run.
 fn prefix(i: usize) -> String {
     format!("c{i}")
 }
 
-/// The result table, printed a row at a time as cases finish.
+/// The result table, printed a row at a time as runs finish.
 struct Table {
     total: usize,
     /// Width of the progress column, such as `12/16`.
     progress_width: usize,
-    name_width: usize,
+    case_width: usize,
+    /// Width of the scenario column, which only runs in several scenarios
+    /// have.
+    scenario_width: Option<usize>,
 }
 
 impl Table {
-    fn new(cases: &[Case]) -> Self {
-        let total = cases.len();
+    fn new(runs: &[(&Case, &Scenario)], has_scenarios: bool) -> Self {
+        let total = runs.len();
+        let width = |header: &str, name: fn(&(&Case, &Scenario)) -> usize| {
+            runs.iter()
+                .map(name)
+                .chain([header.len()])
+                .max()
+                .unwrap_or_default()
+        };
         Self {
             total,
             progress_width: 2 * total.to_string().len() + 1,
-            name_width: cases
-                .iter()
-                .map(|c| c.name.len())
-                .chain(["case".len()])
-                .max()
-                .unwrap_or_default(),
+            case_width: width("case", |(c, _)| c.name.len()),
+            scenario_width: has_scenarios.then(|| width("scenario", |(_, s)| s.name.len())),
         }
     }
 
     fn header(&self) {
         println!(
-            "{:pw$}  {:nw$}  direct  sukima  verdict",
+            "{:pw$}  {:cw$}  {}direct  sukima  verdict",
             "",
             "case",
+            self.scenario("scenario"),
             pw = self.progress_width,
-            nw = self.name_width,
+            cw = self.case_width,
         );
     }
 
-    /// Prints the row of `report`, the `done`th case to finish.
+    /// Prints the row of `report`, the `done`th run to finish.
     fn row(&self, done: usize, report: &Report) {
         let reached = |path: fn(&Paths<Probe>) -> &Probe| match &report.probes {
             Some(probes) if path(probes).is_ok() => "yes",
@@ -224,23 +250,32 @@ impl Table {
             None => "-",
         };
         println!(
-            "{:>pw$}  {:nw$}  {:6}  {:6}  {}",
+            "{:>pw$}  {:cw$}  {}{:6}  {:6}  {}",
             format!("{done}/{}", self.total),
-            report.name,
+            report.case,
+            self.scenario(report.scenario),
             reached(|p| &p.direct),
             reached(|p| &p.sukima),
             report.verdict,
             pw = self.progress_width,
-            nw = self.name_width,
+            cw = self.case_width,
         );
+    }
+
+    /// Returns the scenario cell with its separator, empty without the column.
+    fn scenario(&self, name: &str) -> String {
+        self.scenario_width
+            .map(|width| format!("{name:width$}  "))
+            .unwrap_or_default()
     }
 }
 
 #[derive(Serialize)]
 struct Report<'a> {
-    name: &'a str,
+    case: &'a str,
+    scenario: &'a str,
     /// Each path's request: null if it completed, else why not; none if the
-    /// case could not run.
+    /// run could not happen.
     #[serde(serialize_with = "serialize_probes")]
     probes: Option<Paths<Probe>>,
     verdict: Verdict,
@@ -261,14 +296,15 @@ fn serialize_probes<S: Serializer>(
 }
 
 impl<'a> Report<'a> {
-    fn new(case: &'a Case, result: anyhow::Result<Paths<Probe>>) -> Self {
+    fn new(case: &'a Case, scenario: &'a Scenario, result: anyhow::Result<Paths<Probe>>) -> Self {
         let (probes, error) = match result {
             Ok(probes) => (Some(probes), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         Self {
-            name: &case.name,
-            verdict: Verdict::of(case, probes.as_ref()),
+            case: &case.name,
+            scenario: &scenario.name,
+            verdict: Verdict::of(case, scenario, probes.as_ref()),
             probes,
             error,
         }
@@ -287,23 +323,23 @@ enum Verdict {
     /// sukima reached the origin despite a known reason not to: the case's
     /// `known` is stale.
     Fixed,
-    /// The direct request did not do what the case says, so the
-    /// perturbation is not the one the case means to test.
+    /// The direct request did not do what the case says, so the case is not
+    /// testing what it means to.
     Invalid,
-    /// The case could not run.
+    /// The run could not happen.
     Error,
 }
 
 impl Verdict {
-    /// Judges a case from its probes, none if it could not run.
-    fn of(case: &Case, probes: Option<&Paths<Probe>>) -> Self {
+    /// Judges a run from its probes, none if it could not happen.
+    fn of(case: &Case, scenario: &Scenario, probes: Option<&Paths<Probe>>) -> Self {
         let Some(probes) = probes else {
             return Self::Error;
         };
         if probes.direct.is_ok() != case.expects_direct() {
             return Self::Invalid;
         }
-        match (probes.sukima.is_ok(), case.known.is_some()) {
+        match (probes.sukima.is_ok(), case.known_in(scenario).is_some()) {
             (true, false) => Self::Ok,
             (false, false) => Self::Fail,
             (false, true) => Self::Known,
@@ -311,7 +347,7 @@ impl Verdict {
         }
     }
 
-    /// Returns whether the case went as its definition says.
+    /// Returns whether the run went as its case says.
     fn is_expected(self) -> bool {
         matches!(self, Self::Ok | Self::Known)
     }
