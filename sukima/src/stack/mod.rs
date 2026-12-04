@@ -1,16 +1,14 @@
 //! sukima's own TCP/IP stack: smoltcp on the AF_XDP device. [`Net::drive`]
-//! runs it; TCP connections and name resolution live in the submodules.
+//! runs it; TCP connections and DNS queries live in the submodules.
 
 mod dns;
 mod tcp;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     future::poll_fn,
     hash::{BuildHasher as _, RandomState},
     io,
-    net::Ipv4Addr,
     pin::pin,
     rc::Rc,
     task::{Poll, Waker},
@@ -25,6 +23,7 @@ use smoltcp::{
     wire::IpCidr,
 };
 
+pub use self::tcp::TcpStream;
 use crate::{config::Config, xsk::Device};
 
 /// Handle to the stack, shared by the driver and every stream on the single
@@ -44,7 +43,6 @@ struct Stack {
     device: Device,
     sockets: SocketSet<'static>,
     dns: SocketHandle,
-    hosts: HashMap<String, Ipv4Addr>,
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_port: u16,
@@ -85,7 +83,6 @@ impl Net {
                 device,
                 sockets,
                 dns,
-                hosts: config.hosts.clone(),
                 closing: vec![],
                 next_port: 49152 + (seed % 16384) as u16,
                 epoch: std_time::Instant::now(),

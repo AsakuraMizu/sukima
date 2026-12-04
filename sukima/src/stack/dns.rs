@@ -1,5 +1,5 @@
-//! Name resolution: the static table first, then sukima's own DNS servers. The
-//! host's resolver configuration is never consulted.
+//! DNS over the stack: queries to sukima's own DNS servers. The host's
+//! resolver configuration is never consulted.
 
 use std::{future::poll_fn, io, net::Ipv4Addr, task::Poll};
 
@@ -16,16 +16,11 @@ pub(super) fn socket(servers: &[Ipv4Addr]) -> dns::Socket<'static> {
 }
 
 impl Net {
-    pub(super) async fn resolve(&self, host: &str) -> io::Result<Ipv4Addr> {
-        if let Ok(addr) = host.parse() {
-            return Ok(addr);
-        }
+    /// Queries the configured DNS servers for an A record of `host`.
+    pub async fn resolve(&self, host: &str) -> io::Result<Ipv4Addr> {
         let handle = {
             let mut stack = self.stack.borrow_mut();
             let stack = &mut *stack;
-            if let Some(&addr) = stack.hosts.get(host) {
-                return Ok(addr);
-            }
             let dns = stack.sockets.get_mut::<dns::Socket>(stack.dns);
             dns.start_query(stack.iface.context(), host, DnsQueryType::A)
                 .map_err(|e| io::Error::other(format!("resolve {host}: {e}")))?

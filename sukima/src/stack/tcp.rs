@@ -1,14 +1,13 @@
-//! TCP connections over the stack: opening them, the byte stream hyper reads
-//! and writes, and removing them once closed.
+//! TCP connections over the stack: opening them, their byte streams, and
+//! removing them once closed.
 
-use std::{
-    future::poll_fn,
-    io,
-    pin::Pin,
-    task::{Context, Poll},
+use std::{future::poll_fn, io, net::SocketAddrV4, rc::Rc, task::Poll};
+
+use compio::{
+    buf::{BufResult, IoBuf, IoBufMut},
+    io::{AsyncRead, AsyncWrite, util::Splittable},
 };
-
-use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration, wire::IpAddress};
+use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration};
 
 use super::{Net, Stack};
 
@@ -18,8 +17,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUFFER: usize = 64 * 1024;
 
 impl Net {
-    pub async fn connect(&self, host: &str, port: u16) -> io::Result<TcpStream> {
-        let addr = self.resolve(host).await?;
+    pub async fn connect(&self, addr: SocketAddrV4) -> io::Result<TcpStream> {
         let handle = {
             let mut stack = self.stack.borrow_mut();
             let stack = &mut *stack;
@@ -31,19 +29,19 @@ impl Net {
             let local = stack.next_port;
             stack.next_port = if local == u16::MAX { 49152 } else { local + 1 };
             socket
-                .connect(stack.iface.context(), (IpAddress::Ipv4(addr), port), local)
+                .connect(stack.iface.context(), addr, local)
                 .map_err(io::Error::other)?;
             stack.sockets.add(socket)
         };
         self.kick();
         let start = std::time::Instant::now();
         // Dropping the stream on failure closes the socket.
-        let stream = TcpStream {
+        let stream = TcpStream(Rc::new(Socket {
             net: self.clone(),
             handle,
-        };
+        }));
         poll_fn(|cx| {
-            stream.with(|socket| match socket.state() {
+            stream.0.with(|socket| match socket.state() {
                 tcp::State::Established => {
                     socket.set_timeout(None);
                     Poll::Ready(Ok(()))
@@ -52,12 +50,12 @@ impl Net {
                     Poll::Ready(Err(if start.elapsed() >= CONNECT_TIMEOUT.into() {
                         io::Error::new(
                             io::ErrorKind::TimedOut,
-                            format!("connect to {addr}:{port} timed out"),
+                            format!("connect to {addr} timed out"),
                         )
                     } else {
                         io::Error::new(
                             io::ErrorKind::ConnectionRefused,
-                            format!("connect to {addr}:{port} refused"),
+                            format!("connect to {addr} refused"),
                         )
                     }))
                 }
@@ -89,100 +87,117 @@ pub(super) fn reap(stack: &mut Stack) {
     });
 }
 
-pub struct TcpStream {
+/// A connection over the stack. Its halves share the socket, which is closed
+/// once both are dropped; shutting down the write half sends FIN.
+pub struct TcpStream(Rc<Socket>);
+
+struct Socket {
     net: Net,
     handle: SocketHandle,
 }
 
-impl TcpStream {
+impl Socket {
     fn with<R>(&self, f: impl FnOnce(&mut tcp::Socket<'static>) -> R) -> R {
         let mut stack = self.net.stack.borrow_mut();
         f(stack.sockets.get_mut(self.handle))
     }
 }
 
-impl hyper::rt::Read for TcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        let read = self.with(|socket| -> Poll<io::Result<usize>> {
-            // SAFETY: only initialized bytes are written into the cursor's
-            // unfilled part, and only that many are advanced below.
-            let unfilled = unsafe { buf.as_mut() };
-            let n = socket.recv(|data| {
-                let n = data.len().min(unfilled.len());
-                for (dst, &src) in unfilled.iter_mut().zip(&data[..n]) {
-                    dst.write(src);
-                }
-                (n, n)
-            });
-            match n {
-                Ok(0) if socket.may_recv() => {
-                    socket.register_recv_waker(cx.waker());
-                    Poll::Pending
-                }
-                Ok(n) => Poll::Ready(Ok(n)),
-                // The peer closed its side: end of stream.
-                Err(tcp::RecvError::Finished) => Poll::Ready(Ok(0)),
-                Err(tcp::RecvError::InvalidState) => {
-                    Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
-                }
+impl AsyncRead for TcpStream {
+    async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
+        let result = poll_fn(|cx| {
+            let dst = buf.as_uninit();
+            if dst.is_empty() {
+                return Poll::Ready(Ok(0));
             }
-        });
-        let Poll::Ready(n) = read? else {
-            return Poll::Pending;
-        };
-        if n > 0 {
-            // SAFETY: `n` bytes were initialized above.
-            unsafe { buf.advance(n) };
-            // Freed receive window; let the stack advertise it.
-            self.net.kick();
+            self.0.with(|socket| {
+                let n = socket.recv(|data| {
+                    let n = data.len().min(dst.len());
+                    for (dst, &src) in dst.iter_mut().zip(&data[..n]) {
+                        dst.write(src);
+                    }
+                    (n, n)
+                });
+                match n {
+                    Ok(0) if socket.may_recv() => {
+                        socket.register_recv_waker(cx.waker());
+                        Poll::Pending
+                    }
+                    Ok(n) => Poll::Ready(Ok(n)),
+                    // The peer closed its side: end of stream.
+                    Err(tcp::RecvError::Finished) => Poll::Ready(Ok(0)),
+                    Err(tcp::RecvError::InvalidState) => {
+                        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+                    }
+                }
+            })
+        })
+        .await;
+        if let Ok(n) = result {
+            // SAFETY: the first `n` bytes were initialized above.
+            unsafe { buf.set_len(n) };
+            if n > 0 {
+                // Freed receive window; let the stack advertise it.
+                self.0.net.kick();
+            }
         }
-        Poll::Ready(Ok(()))
+        BufResult(result, buf)
     }
 }
 
-impl hyper::rt::Write for TcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let written = self.with(|socket| {
-            if !socket.may_send() {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+impl AsyncWrite for TcpStream {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let src = buf.as_init();
+        let result = poll_fn(|cx| {
+            if src.is_empty() {
+                return Poll::Ready(Ok(0));
             }
-            match socket.send_slice(buf) {
-                Ok(0) => {
-                    socket.register_send_waker(cx.waker());
-                    Poll::Pending
+            self.0.with(|socket| {
+                if !socket.may_send() {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                 }
-                Ok(n) => Poll::Ready(Ok(n)),
-                Err(tcp::SendError::InvalidState) => {
-                    Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+                match socket.send_slice(src) {
+                    Ok(0) => {
+                        socket.register_send_waker(cx.waker());
+                        Poll::Pending
+                    }
+                    Ok(n) => Poll::Ready(Ok(n)),
+                    Err(tcp::SendError::InvalidState) => {
+                        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+                    }
                 }
-            }
-        });
-        if let Poll::Ready(Ok(_)) = written {
-            self.net.kick();
+            })
+        })
+        .await;
+        if matches!(result, Ok(n) if n > 0) {
+            self.0.net.kick();
         }
-        written
+        BufResult(result, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    /// Written bytes are already in the socket's buffer, which the stack sends
+    /// on its own.
+    async fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.with(|socket| socket.close());
-        self.net.kick();
-        Poll::Ready(Ok(()))
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.0.with(|socket| socket.close());
+        self.0.net.kick();
+        Ok(())
     }
 }
 
-impl Drop for TcpStream {
+impl Splittable for TcpStream {
+    type ReadHalf = Self;
+    type WriteHalf = Self;
+
+    fn split(self) -> (Self, Self) {
+        (Self(self.0.clone()), self)
+    }
+}
+
+impl Drop for Socket {
     fn drop(&mut self) {
         self.with(|socket| {
             socket.close();

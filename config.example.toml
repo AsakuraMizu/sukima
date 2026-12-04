@@ -1,0 +1,23 @@
+# Interface the XDP program attaches to.
+interface = "eth0"
+# sukima's own address on that interface, distinct from the host's, with the subnet's prefix length.
+address = "192.0.2.10/24"
+gateway = "192.0.2.1"
+# DNS servers sukima queries over its own stack; at most 4.
+dns = ["192.0.2.53"]
+
+# Loopback endpoint the harness sends plain HTTP requests to, e.g. as ANTHROPIC_BASE_URL.
+listen = "127.0.0.1:7890"
+# Where those requests are forwarded; http:// only, without a path.
+upstream = "http://relay.example.com:8080"
+
+# What carries outbound connections: "sukima" (its own stack on AF_XDP, the default) or "kernel"
+# (the host's network stack, for comparison).
+transport = "sukima"
+# What resolves names missing from [hosts]: "sukima" (the dns servers above, queried over sukima's
+# stack, the default) or "system" (the host's resolver, for comparison).
+resolver = "sukima"
+
+# Static name resolution, consulted before the resolver.
+[hosts]
+"relay.example.com" = "203.0.113.10"

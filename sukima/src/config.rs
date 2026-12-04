@@ -23,8 +23,32 @@ pub struct Config {
     /// Loopback endpoint the harness sends plain HTTP requests to.
     pub listen: SocketAddr,
     pub upstream: Upstream,
-    /// Static name resolution, consulted before DNS.
+    /// Static name resolution, consulted before the resolver.
     pub hosts: HashMap<String, Ipv4Addr>,
+    pub transport: Transport,
+    pub resolver: Resolver,
+}
+
+/// What carries outbound connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Transport {
+    /// sukima's own stack on AF_XDP.
+    #[default]
+    Sukima,
+    /// The host's network stack, for comparison.
+    Kernel,
+}
+
+/// What resolves names missing from the static table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Resolver {
+    /// The `dns` servers, queried over sukima's own stack.
+    #[default]
+    Sukima,
+    /// The host's resolver, for comparison.
+    System,
 }
 
 /// Where reverse-proxied requests go.
@@ -48,6 +72,10 @@ struct File {
     upstream: String,
     #[serde(default)]
     hosts: HashMap<String, Ipv4Addr>,
+    #[serde(default)]
+    transport: Transport,
+    #[serde(default)]
+    resolver: Resolver,
 }
 
 impl Config {
@@ -71,6 +99,8 @@ impl Config {
             listen: file.listen,
             upstream: Upstream::parse(&file.upstream).context("upstream")?,
             hosts: file.hosts,
+            transport: file.transport,
+            resolver: file.resolver,
         })
     }
 }
