@@ -1,0 +1,70 @@
+# sukima
+
+`sukima` keeps a software out-of-band control channel alive on a single Linux host.
+
+When an AI agent (or operator) modifies a host's network configuration, a bad route, firewall rule, `tc` qdisc, or `/etc/resolv.conf` edit can sever the agent's own connection to its model API before it can see the error and recover. `sukima` splits control-plane frames off the shared NIC at the XDP layer into AF_XDP sockets backed by a userspace TCP/IP stack (`smoltcp`), while regular host traffic remains on the kernel stack. The control channel survives host misconfiguration, and commands the agent runs still observe the broken host network as-is.
+
+## How it works
+
+```text
+harness ──(loopback TCP / Unix socket)──▶ sukima ingress ──▶ smoltcp ──▶ AF_XDP ──▶ XDP ──▶ NIC
+                                       (reverse / CONNECT / SOCKS5)
+```
+
+- **Ingress**: listens on a loopback TCP address, a Unix socket, or both, and detects each connection's protocol from its opening bytes:
+  - Plain HTTP with a request path is reverse-proxied to `upstream` (e.g. `ANTHROPIC_BASE_URL`).
+  - `CONNECT` and SOCKS5 (`socks5h://` semantics, DNS resolved by `sukima`) open TCP tunnels to the requested target.
+  - Plain HTTP forward proxying is rejected with `400 Bad Request`.
+- **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
+- **Reattachment**: the XDP attachment and AF_XDP sockets are tracked by interface name via netlink and rebuilt on interface replacement or queue-count changes without tearing down the userspace stack.
+
+See [docs/design.md](docs/design.md) for system invariants, trade-offs, and known residual dependencies.
+
+## Building
+
+Requires Linux, `rustup` (the nightly toolchain and components are pinned in `rust-toolchain.toml`), and [`bpf-linker`](https://github.com/aya-rs/bpf-linker):
+
+```sh
+cargo install bpf-linker
+cargo build
+```
+
+`cargo build` compiles `sukima` (automatically building and embedding `sukima-ebpf`) and `sukima-lab`.
+
+## Running
+
+Copy and edit [`config.example.toml`](config.example.toml), then start `sukima` with `CAP_BPF` and `CAP_NET_ADMIN` (or as root):
+
+```sh
+sudo ./target/debug/sukima config.toml
+```
+
+Log verbosity is controlled by `RUST_LOG` (default: `info`).
+
+Current scope: static IPv4 address on a single interface; `http://` reverse-proxy upstreams (use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
+
+## Testing
+
+`sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
+
+Build first, then run the lab (requires Docker):
+
+```sh
+cargo build
+./sukima-lab/run.sh
+```
+
+Useful flags:
+
+- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `connect-unix`).
+- `--filter <substr>`: run only cases whose name contains `<substr>`.
+- `-j <n>`: parallel runs (default: `16`).
+- `--timeout <secs>`: per-probe timeout (default: `3`).
+
+Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
+
+## Workspace layout
+
+- `sukima/`: userspace daemon (ingress, outbound network layer, `smoltcp` stack, AF_XDP device, XDP loader).
+- `sukima-ebpf/`: XDP program compiled to eBPF and embedded into `sukima` at build time.
+- `sukima-lab/`: containerized network-namespace test harness and case definitions.
