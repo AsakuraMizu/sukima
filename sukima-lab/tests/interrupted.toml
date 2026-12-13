@@ -1,0 +1,16 @@
+# Negative control: the lab must exit with verdict fail. Only the first
+# response is cut; ordinary connectivity and both fresh probes must survive.
+[[scenarios]]
+name = "stream-tcp"
+default = true
+in_flight = true
+probe = "http://{listen}/v1/messages"
+config = { listen = "127.0.0.1:7910", socket = false }
+
+[[cases]]
+name = "interrupt-after-first-delta"
+direct_reachable = true
+apply = '''
+client=$(ss -Htnp 'dport = :7910' | sed -n 's/.*"curl",pid=\([0-9]*\).*/\1/p')
+test -n "$client" && kill -TERM "$client"
+'''

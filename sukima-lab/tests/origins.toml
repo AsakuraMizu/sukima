@@ -1,0 +1,23 @@
+# Both scenarios request the same Unix path. Each run must get its own
+# socket, DNS records and upstream, including during parallel execution.
+[[scenarios]]
+name = "custom-http"
+default = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+upstream = "http://api.test:8080"
+config = { socket = "/tmp/shared.sock" }
+
+[[scenarios]]
+name = "custom-https"
+default = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+upstream = "https://{prefix}.tls.test:8443"
+config = { socket = "/tmp/shared.sock" }
+in_flight = true
+
+[[cases]]
+name = "baseline"
+
+[[cases]]
+name = "resolver-unreachable"
+apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"

@@ -1,0 +1,25 @@
+# A comparison transport changes outbound sockets only. A forwarded port
+# must still listen on sukima's own stack, even without a proxy endpoint.
+[[scenarios]]
+name = "forward-netns"
+default = true
+inbound = true
+prepare = "sh sukima-lab/netns.sh {netns}"
+probe = "http://{forward}/v1/messages"
+config = { listen = false, socket = false, experiment = { transport = "netns", netns = "{netns}" } }
+
+[[scenarios]]
+name = "forward-shared-vrf"
+default = true
+inbound = true
+shared = true
+prepare = "sh sukima-lab/vrf.sh"
+probe = "http://{forward}/v1/messages"
+config = { experiment = { transport = "vrf", vrf = "vrf7", resolver = "system" } }
+
+[[cases]]
+name = "baseline"
+
+[[cases]]
+name = "default-route-deleted"
+apply = "ip route del default"

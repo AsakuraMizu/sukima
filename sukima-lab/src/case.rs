@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{HOST_IP, LOCAL_SERVICE, Origin, SUKIMA_LISTEN, Topology};
+use crate::topology::{HOST_IP, LOCAL_SERVICE, Node, Topology};
 
 /// The origin when a scenario names none.
 const DEFAULT_UPSTREAM: &str = "http://example.com";
@@ -25,7 +25,7 @@ const DEFAULT_UPSTREAM: &str = "http://example.com";
 const MESSAGES: &str = "/v1/messages";
 /// Size of the prompt sent and of the reply streamed back, about that of a long
 /// conversation, so both directions carry full-sized segments.
-const BODY_SIZE: usize = 256 << 10;
+pub const BODY_SIZE: usize = 256 << 10;
 
 /// The scenarios and cases of a lab file.
 pub struct Plan {
@@ -111,7 +111,7 @@ pub struct Scenario {
     pub name: String,
     /// Share the host's IPv4 address and reserve a port range for sukima.
     #[serde(default)]
-    shared: bool,
+    pub shared: bool,
     /// Whether the lab runs in this scenario when given none.
     #[serde(default, rename = "default")]
     is_default: bool,
@@ -123,15 +123,33 @@ pub struct Scenario {
     /// through a port sukima forwards to it, and directly at its own port on
     /// the host's address.
     #[serde(default)]
-    inbound: bool,
+    pub inbound: bool,
     /// curl arguments that send the request through sukima. `{listen}` and
     /// `{socket}` stand for sukima's TCP and unix socket endpoints,
     /// `{forward}` for its forwarded endpoint.
-    probe: String,
+    pub probe: String,
     /// Requests sent at once on each path; the path is reached only if every
     /// one completes.
     #[serde(default = "one")]
     concurrency: NonZeroUsize,
+    #[serde(default)]
+    pub config: toml::Table,
+    pub prepare: Option<String>,
+    /// DNS records and options in place of the default example.com record.
+    pub dnsmasq: Option<Vec<String>>,
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub comparison: bool,
+    #[serde(default)]
+    pub in_flight: bool,
+}
+
+/// One endpoint for the origin server, its certificate and both request paths.
+pub struct Upstream {
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
 }
 
 fn one() -> NonZeroUsize {
@@ -140,9 +158,18 @@ fn one() -> NonZeroUsize {
 
 impl Scenario {
     fn check(&self) -> anyhow::Result<()> {
-        self.origin()?;
+        self.upstream("c0")?;
+        if self.in_flight && self.inbound {
+            bail!("in_flight requires an outbound model request");
+        }
         if self.inbound && self.upstream.is_some() {
             bail!("inbound and upstream both set what the direct request goes to");
+        }
+        if self.config.contains_key("upstream") {
+            bail!("use the scenario upstream field instead of config.upstream");
+        }
+        if self.comparison && self.in_flight {
+            bail!("comparison cannot be combined with in_flight");
         }
         if !self.inbound && self.probe.contains("{forward}") {
             bail!("the probe names {{forward}}, but the scenario is not inbound");
@@ -150,20 +177,47 @@ impl Scenario {
         Ok(())
     }
 
-    fn upstream(&self) -> &str {
-        self.upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM)
+    pub fn upstream(&self, prefix: &str) -> anyhow::Result<Upstream> {
+        let url = self
+            .upstream
+            .as_deref()
+            .unwrap_or(DEFAULT_UPSTREAM)
+            .replace("{prefix}", prefix);
+        let uri: http::Uri = url.parse().context("invalid upstream URL")?;
+        let tls = match uri.scheme_str() {
+            Some("http") => false,
+            Some("https") => true,
+            _ => bail!("expected an http:// or https:// upstream"),
+        };
+        let authority = uri.authority().context("missing upstream host")?;
+        if authority.as_str().contains('@') || uri.path() != "/" || uri.query().is_some() {
+            bail!("upstream must have no credentials, path or query");
+        }
+        let host = authority.host();
+        let port = match &authority.as_str()[host.len()..] {
+            "" if tls => 443,
+            "" => 80,
+            _ => authority
+                .port_u16()
+                .filter(|&port| port != 0)
+                .context("invalid upstream port")?,
+        };
+        Ok(Upstream {
+            url: url.trim_end_matches('/').to_owned(),
+            host: host.to_owned(),
+            port,
+            tls,
+        })
     }
 
-    /// Returns what the origin serves the mock over: the scheme of `upstream`.
-    fn origin(&self) -> anyhow::Result<Origin> {
-        match self.upstream().split_once("://") {
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => Ok(Origin::Http),
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => Ok(Origin::Https),
-            _ => bail!(
-                "upstream must be an http:// or https:// URL, got {}",
-                self.upstream()
-            ),
-        }
+    /// Whether the experiment requests the namespace managed by the lab.
+    pub fn needs_netns(&self) -> bool {
+        self.config
+            .get("experiment")
+            .and_then(toml::Value::as_table)
+            .and_then(|experiment| experiment.get("netns"))
+            .and_then(toml::Value::as_str)
+            == Some("{netns}")
     }
 }
 
@@ -175,6 +229,9 @@ pub struct Case {
     pub apply: Option<String>,
     /// Shell script run in the gateway right after `apply`.
     gw: Option<String>,
+    /// Warm the channel and keep its DNS and neighbor caches across the fault.
+    #[serde(default)]
+    warmup: bool,
     /// Where the direct request still completes after `apply` and `gw`. Most
     /// cases are meant to break the host; one that does not is not the case
     /// it means to be.
@@ -249,43 +306,23 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology = Topology::build(
-            prefix,
-            dir.clone(),
-            &fixtures,
-            scenario.origin()?,
-            scenario.shared,
-            scenario.inbound,
-        )?;
-        let sukima_probe = scenario
-            .probe
-            .replace("{listen}", SUKIMA_LISTEN)
-            .replace("{socket}", &topology.socket().display().to_string())
-            .replace("{forward}", &topology.forward().to_string());
-        topology.start_sukima(&env.sukima, scenario.upstream())?;
-        if let Some(script) = &self.apply {
-            topology.host.run(script).context("apply")?;
-        }
-        if let Some(script) = &self.gw {
-            topology.run_gw(script).context("gw")?;
-        }
-        let (client, direct_target) = if scenario.inbound {
-            (
-                &topology.origin,
-                format!("http://{HOST_IP}:{}{MESSAGES}", LOCAL_SERVICE.port()),
-            )
-        } else {
-            (
-                &topology.host,
-                format!("{}{MESSAGES}", scenario.upstream().trim_end_matches('/')),
-            )
-        };
+        let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario)?;
+        let sukima_probe = topology.start_sukima(&env.sukima, scenario, prefix)?;
         let cacert = topology
             .ca()
-            .map(|ca| format!(" --cacert {}", ca.display()))
+            .map(|ca| format!(" --cacert {}", shell_path(ca)))
             .unwrap_or_default();
+        let timeout = env
+            .timeout
+            .unwrap_or_else(|| Duration::from_secs(scenario.timeout_secs.unwrap_or(3)));
+        let command = format!(
+            "curl -sSf -m {}{cacert} -H 'content-type: application/json' -H 'anthropic-version: \
+             2023-06-01' --data-binary @{}",
+            timeout.as_secs_f64(),
+            shell_path(&request)
+        );
         let concurrency = scenario.concurrency.get();
-        let probe = |name: &str, target: &str| -> anyhow::Result<Probe> {
+        let probe = |client: &Node, name: &str, target: &str| -> anyhow::Result<Probe> {
             // One curl process opens every connection at once, so they arrive
             // together rather than spread over the startup of many processes.
             let outputs: Vec<PathBuf> = (0..concurrency)
@@ -293,15 +330,11 @@ impl Case {
                 .collect();
             let transfers: String = outputs
                 .iter()
-                .map(|output| format!(" -o {} {target}", output.display()))
+                .map(|output| format!(" -o {} {target}", shell_path(output)))
                 .collect();
             let output = client.sh(&format!(
-                "curl -sSf -m {}{cacert} -H 'content-type: application/json' -H \
-                 'anthropic-version: 2023-06-01' --data-binary @{} --parallel \
-                 --parallel-immediate --parallel-max {concurrency} -w '%{{urlnum}} %{{exitcode}} \
-                 %{{errormsg}}\\n'{transfers}",
-                env.timeout.as_secs_f64(),
-                request.display()
+                "{command} --parallel --parallel-immediate --parallel-max {concurrency} -w \
+                 '%{{urlnum}} %{{exitcode}} %{{errormsg}}\\n'{transfers}",
             ))?;
             let failures = failures(&output, &outputs);
             for output in &outputs {
@@ -316,12 +349,60 @@ impl Case {
                 )),
             })
         };
+        if !scenario.in_flight && (scenario.comparison || self.warmup) {
+            let client = if scenario.inbound {
+                &topology.origin
+            } else {
+                &topology.host
+            };
+            probe(client, "preflight", &sukima_probe)?
+                .map_err(anyhow::Error::msg)
+                .context("channel before apply")?;
+            if scenario.comparison && !self.warmup {
+                // A cached answer from the preflight would hide a DNS failure.
+                topology.stop_preflight()?;
+                topology.start_sukima(&env.sukima, scenario, prefix)?;
+            }
+        }
+        let apply = || -> anyhow::Result<()> {
+            if let Some(script) = &self.apply {
+                topology.host.run(script).context("apply on host")?;
+            }
+            if let Some(script) = &self.gw {
+                topology.run_gw(script).context("apply on gateway")?;
+            }
+            Ok(())
+        };
+        let in_flight = if scenario.in_flight {
+            Some(crate::stream::during(
+                &topology.host,
+                &dir,
+                &format!("{command} {sukima_probe}"),
+                timeout,
+                apply,
+            )?)
+        } else {
+            apply()?;
+            None
+        };
+        let (client, direct_target) = if scenario.inbound {
+            (
+                &topology.origin,
+                format!("http://{HOST_IP}:{}{MESSAGES}", LOCAL_SERVICE.port()),
+            )
+        } else {
+            (
+                &topology.host,
+                shell_quote(&format!("{}{MESSAGES}", topology.upstream.url)),
+            )
+        };
         thread::scope(|s| {
-            let direct = s.spawn(|| probe("direct", &direct_target));
-            let sukima = probe("sukima", &sukima_probe)?;
+            let direct = s.spawn(|| probe(client, "direct", &direct_target));
+            let sukima = probe(client, "sukima", &sukima_probe)?;
             Ok(Paths {
                 direct: direct.join().expect("probe thread")?,
                 sukima,
+                in_flight,
             })
         })
     }
@@ -374,6 +455,16 @@ pub struct Paths<T> {
     pub direct: T,
     /// Through sukima.
     pub sukima: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<T>,
+}
+
+pub(crate) fn shell_path(path: &Path) -> String {
+    shell_quote(&path.to_string_lossy())
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Whether a request completed, or why it did not.
@@ -385,7 +476,7 @@ pub struct Env {
     /// Parent of each case's config and log directory.
     pub work: PathBuf,
     /// How long a request may take before it counts as failed.
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
 }
 
 impl Env {
