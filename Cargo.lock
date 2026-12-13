@@ -1572,6 +1572,7 @@ dependencies = [
  "rcgen",
  "serde",
  "smoltcp",
+ "socket2",
  "sukima-ebpf",
  "tempfile",
  "toml",

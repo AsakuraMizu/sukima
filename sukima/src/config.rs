@@ -80,10 +80,17 @@ impl Config {
             bail!("at least one of listen, socket and forward must be given");
         }
         let forward = forwards(file.forward, shared_ports.as_ref())?;
+        let experiment = &file.experiment;
+        if experiment.netns.is_some() != (experiment.transport == Transport::Netns) {
+            bail!("experiment.netns must be set exactly when transport is 'netns'");
+        }
+        if experiment.vrf.is_some() != (experiment.transport == Transport::Vrf) {
+            bail!("experiment.vrf must be set exactly when transport is 'vrf'");
+        }
         let dns = match file.dns {
             Some(dns) => dns,
             // Only the harness's connections resolve names.
-            None if !has_ingress || file.experiment.resolver == Resolver::System => vec![],
+            None if !has_ingress || experiment.resolver == Resolver::System => vec![],
             None => host_dns(resolv_confs)?,
         };
         Ok(Self {
@@ -149,6 +156,8 @@ pub struct Experiment {
     /// PEM file of the CA certificates an https upstream is verified against,
     /// instead of the built-in roots.
     pub upstream_ca: Option<PathBuf>,
+    pub netns: Option<PathBuf>,
+    pub vrf: Option<String>,
 }
 
 /// What carries outbound connections.
@@ -160,13 +169,15 @@ pub enum Transport {
     Sukima,
     /// The host's network stack, for comparison.
     Kernel,
+    Netns,
+    Vrf,
 }
 
 /// What resolves names missing from the static table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Resolver {
-    /// The `dns` servers, queried over sukima's own stack.
+    /// The configured DNS servers, queried through the selected network domain.
     #[default]
     Sukima,
     /// The host's resolver, for comparison.
@@ -472,6 +483,27 @@ options edns0 trust-ad
         assert_eq!(config.dns, [A]);
         let config = Config::validate(file("dns = []"), &[&etc]).unwrap();
         assert!(config.dns.is_empty());
+    }
+
+    #[test]
+    fn comparison_transports_require_exactly_their_own_target() {
+        for (transport, target) in [
+            ("sukima", ""),
+            ("kernel", ""),
+            ("netns", "netns = 'lab'"),
+            ("vrf", "vrf = 'vrf7'"),
+        ] {
+            for fields in [
+                "",
+                "netns = 'lab'",
+                "vrf = 'vrf7'",
+                "netns = 'lab'\nvrf = 'vrf7'",
+            ] {
+                let text = format!("dns = []\n[experiment]\ntransport = '{transport}'\n{fields}");
+                let result = Config::validate(file(&text), &[]);
+                assert_eq!(result.is_ok(), fields == target, "{text}: {result:?}");
+            }
+        }
     }
 
     #[test]

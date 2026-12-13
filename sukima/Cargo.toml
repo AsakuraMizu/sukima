@@ -16,6 +16,7 @@ http-body-util = "0.1.5"
 httparse = "1"
 hyper = { version = "1.13.0", features = ["client", "server", "http1"] }
 libc = "0.2"
+socket2 = "0.6"
 memmap2 = "0.9"
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.34"

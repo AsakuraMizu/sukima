@@ -93,6 +93,20 @@ Useful flags:
 
 Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
 
+To compare outbound connections, set `transport` under `[experiment]`.
+
+| `transport` | Outbound TCP | DNS by default |
+| --- | --- | --- |
+| `"sukima"` (default) | Userspace stack | Userspace stack |
+| `"kernel"` | Host network stack | Userspace stack |
+| `"netns"` | Network namespace named by `netns` | Same namespace |
+| `"vrf"` | VRF device named by `vrf` | Same VRF |
+
+Set `resolver = "system"` to use the host's resolver with any transport.
+
+For `netns`, give an existing namespace's name or absolute path. For `vrf`, give the VRF master device name.
+If you also forward ports, use a separate IP address for the namespace or VRF.
+
 ## Workspace layout
 
 - `sukima/`: userspace daemon (ingress, outbound network layer, `smoltcp` stack, AF_XDP device, XDP loader).
