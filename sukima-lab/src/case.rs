@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{ORIGIN_CA, SUKIMA_LISTEN, SUKIMA_SOCKET, Topology};
+use crate::topology::{Origin, SUKIMA_LISTEN, SUKIMA_SOCKET, Topology};
 
 /// Claude Messages endpoint of the origin's model API mock.
 const MESSAGES: &str = "/v1/messages";
@@ -46,6 +46,9 @@ impl Plan {
             if !names.insert(scenario.name.as_str()) {
                 bail!("scenario {} is defined twice", scenario.name);
             }
+            scenario
+                .origin()
+                .with_context(|| format!("scenario {}", scenario.name))?;
         }
         if !self.scenarios.iter().any(|s| s.is_default) {
             bail!("no scenario is a default");
@@ -103,14 +106,28 @@ pub struct Scenario {
     /// Whether the lab runs in this scenario when given none.
     #[serde(default, rename = "default")]
     is_default: bool,
-    /// The origin as sukima's `upstream`; the direct request goes to the same
-    /// endpoint.
+    /// The origin as sukima's `upstream`, whose scheme says what the origin
+    /// serves the mock over; the direct request goes to the same endpoint.
     #[serde(default = "default_upstream")]
     upstream: String,
     /// curl arguments that send the request to the origin through sukima.
     /// `{listen}` and `{socket}` stand for sukima's TCP and unix socket
     /// endpoints.
     probe: String,
+}
+
+impl Scenario {
+    /// Returns what the origin serves the mock over: the scheme of `upstream`.
+    fn origin(&self) -> anyhow::Result<Origin> {
+        match self.upstream.split_once("://") {
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => Ok(Origin::Http),
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => Ok(Origin::Https),
+            _ => bail!(
+                "upstream must be an http:// or https:// URL, got {}",
+                self.upstream
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -171,19 +188,21 @@ impl Case {
             .probe
             .replace("{listen}", SUKIMA_LISTEN)
             .replace("{socket}", &dir.join(SUKIMA_SOCKET).display().to_string());
-        let ca = dir.join(ORIGIN_CA);
 
-        let mut topology = Topology::build(prefix, dir, &fixtures)?;
+        let mut topology = Topology::build(prefix, dir, &fixtures, scenario.origin()?)?;
         topology.start_sukima(&env.sukima, &scenario.upstream)?;
         if let Some(script) = &self.apply {
             topology.host.run(script).context("apply")?;
         }
+        let cacert = topology
+            .ca()
+            .map(|ca| format!(" --cacert {}", ca.display()))
+            .unwrap_or_default();
         let probe = |target: &str| -> anyhow::Result<Probe> {
             let script = format!(
-                "curl -sSf -m {} --cacert {} -H 'content-type: application/json' -H \
+                "curl -sSf -m {}{cacert} -H 'content-type: application/json' -H \
                  'anthropic-version: 2023-06-01' --data-binary @{} {target}",
                 env.timeout.as_secs_f64(),
-                ca.display(),
                 request.display()
             );
             let output = topology.host.sh(&script)?;

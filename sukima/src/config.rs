@@ -166,14 +166,15 @@ impl Upstream {
         }
         let authority = uri.authority().context("missing host")?;
         // Without userinfo, the host is followed by nothing or by the port,
-        // which the authority's own parser lets be signed, out of range or not
-        // a number at all.
+        // which the authority's own parser lets be signed, zero, out of range
+        // or not a number at all.
         let port = match &authority.as_str()[authority.host().len()..] {
             "" => default_port,
             rest => rest
                 .strip_prefix(':')
                 .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|p| p.parse().ok())
+                .filter(|&p| p != 0)
                 .with_context(|| format!("invalid port, got {s}"))?,
         };
         Ok(Self {
@@ -396,6 +397,8 @@ options edns0 trust-ad
             "https://example.com:",
             "https://example.com:+443",
             "https://[::1]:+443",
+            "https://example.com:0",
+            "https://example.com:000",
         ] {
             assert!(Upstream::parse(s).is_err(), "{s}");
         }

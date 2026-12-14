@@ -4,8 +4,10 @@
 # request through sukima completes. The direct request checks the case itself: it must fail, unless
 # the case sets direct_reachable = true; otherwise the run is invalid. The host's interface is eth0,
 # its address 192.0.2.2/24 and its gateway 192.0.2.1. The origin, example.com, serves a model API
-# mock over http on port 80 and over https on port 443, with a certificate from a CA the lab makes
-# for each run; sukima trusts that CA through [experiment] upstream-ca, and curl through --cacert.
+# mock over http on port 80. In scenarios with an https:// upstream, it serves the mock only over
+# https on port 443, with a certificate from a CA the lab makes for the run, and the mock itself
+# listens only on the origin's loopback, so such a run cannot pass over plaintext; sukima trusts
+# the CA through [experiment] upstream-ca, and curl through --cacert.
 
 # Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
 # proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.

@@ -125,6 +125,15 @@ impl Upstream {
     /// Opens a connection to the upstream, completing the TLS handshake for
     /// an https one.
     async fn connect(&self, network: &Network) -> anyhow::Result<HyperStream<Stream>> {
+        self.connect_with(network, TLS_HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Like [`Self::connect`], giving the TLS handshake `handshake_timeout`.
+    async fn connect_with(
+        &self,
+        network: &Network,
+        handshake_timeout: Duration,
+    ) -> anyhow::Result<HyperStream<Stream>> {
         let (host, port) = (&self.host, self.port);
         let stream = network
             .connect(host, port)
@@ -135,7 +144,7 @@ impl Upstream {
         };
         // SNI and the certificate check use the configured name, never the
         // address it resolved to.
-        let stream = time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.connect(host, stream))
+        let stream = time::timeout(handshake_timeout, tls.connect(host, stream))
             .await
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
             .with_context(|| format!("TLS handshake with {host}:{port}"))?;
@@ -180,10 +189,11 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
-        future::poll_fn,
+        future::{self, poll_fn},
         io::Write as _,
         net::Ipv4Addr,
         task::{Poll, Waker},
+        time::Instant,
     };
 
     use compio::{
@@ -192,7 +202,10 @@ mod tests {
     };
     use compio_tls::{
         LazyConfigAcceptor,
-        rustls::{ServerConfig, pki_types::PrivateKeyDer, server::Acceptor},
+        rustls::{
+            self, CertificateError, InvalidMessage, ServerConfig, pki_types::PrivateKeyDer,
+            server::Acceptor,
+        },
     };
     use futures_util::{StreamExt as _, stream};
     use http_body_util::{BodyExt as _, Empty, StreamBody};
@@ -206,9 +219,11 @@ mod tests {
     const NAME: &str = "upstream.test";
     /// The upstream's response body, sent in these chunks.
     const CHUNKS: [&str; 3] = ["data: one\n\n", "data: two\n\n", "data: [DONE]\n\n"];
-    /// How long the client waits for the response head and the first chunk,
-    /// which the upstream sends on its own, before the test fails.
-    const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How long a test waits for what should arrive promptly, so that a
+    /// regression fails rather than hangs.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Handshake timeout for the test of a silent upstream.
+    const SHORT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(150);
     /// Content type of a TLS handshake record (RFC 8446, section 5.1).
     const HANDSHAKE_RECORD: u8 = 0x16;
 
@@ -296,16 +311,27 @@ mod tests {
         (listener, port)
     }
 
-    /// Serves one connection on `listener` over TLS with `config`, and records
-    /// what it saw. Each request is answered with the first of [`CHUNKS`], then
-    /// the rest once `gate` opens.
+    /// Serves the connections on `listener` one after another over TLS with
+    /// `config`, and records what it saw of the last. Each request is answered
+    /// with the first of [`CHUNKS`], then the rest once `gate` opens.
     async fn serve_tls(
         listener: TcpListener,
         config: Arc<ServerConfig>,
         seen: Rc<RefCell<Seen>>,
         gate: Rc<Gate>,
     ) {
-        let (stream, _) = listener.accept().await.unwrap();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_tls_connection(stream, Arc::clone(&config), &seen, &gate).await;
+        }
+    }
+
+    async fn serve_tls_connection(
+        stream: TcpStream,
+        config: Arc<ServerConfig>,
+        seen: &RefCell<Seen>,
+        gate: &Rc<Gate>,
+    ) {
         let start = LazyConfigAcceptor::new(Acceptor::default(), stream)
             .await
             .unwrap();
@@ -325,7 +351,7 @@ mod tests {
             seen.borrow_mut().host = req.headers().get(HOST).cloned();
             let [first, rest @ ..] =
                 CHUNKS.map(|chunk| Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))));
-            let gate = Rc::clone(&gate);
+            let gate = Rc::clone(gate);
             let rest = stream::once(async move {
                 gate.opened().await;
                 stream::iter(rest)
@@ -351,12 +377,14 @@ mod tests {
         Upstream::new(&upstream, Some(ca.path())).unwrap()
     }
 
+    /// Returns a network on which [`NAME`] is loopback.
+    fn network() -> Network {
+        Network::kernel(HashMap::from([(NAME.to_owned(), Ipv4Addr::LOCALHOST)]))
+    }
+
     /// Sends a request through the reverse proxy to `upstream`.
     async fn request(upstream: Upstream) -> Response<Incoming> {
-        let network = Rc::new(Network::kernel(HashMap::from([(
-            NAME.to_owned(),
-            Ipv4Addr::LOCALHOST,
-        )])));
+        let network = Rc::new(network());
         let (listener, port) = listen().await;
         runtime::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -379,13 +407,31 @@ mod tests {
         sender.send_request(req).await.unwrap()
     }
 
-    /// Asserts that the proxy answers a request to `upstream` with 502 for a
-    /// failed TLS handshake. The status comes first: after a handshake that
+    /// Connects to `upstream` as the proxy does, and returns the rustls error
+    /// that failed the handshake.
+    async fn handshake_error(upstream: &Upstream) -> rustls::Error {
+        let Err(e) = upstream.connect(&network()).await else {
+            panic!("the handshake succeeded");
+        };
+        assert!(e.to_string().starts_with("TLS handshake with "), "{e:#}");
+        let io = e.downcast_ref::<io::Error>().expect("an I/O error");
+        let tls = io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+        tls.unwrap_or_else(|| panic!("not a rustls error: {e:#}"))
+            .clone()
+    }
+
+    /// Asserts that the proxy promptly answers a request to `upstream` with
+    /// 502 for a failed TLS handshake, so that the handshake timeout cannot
+    /// pass for the failure. The status comes first: after a handshake that
     /// wrongly succeeded, the upstream's body would never end.
-    async fn assert_handshake_fails(upstream: Upstream) {
-        let response = request(upstream).await;
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+    async fn assert_proxy_fails(upstream: Upstream) {
+        let body = time::timeout(TEST_TIMEOUT, async {
+            let response = request(upstream).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .expect("the proxy answers before the handshake timeout");
         assert!(body.starts_with(b"sukima: TLS handshake with "), "{body:?}");
     }
 
@@ -406,7 +452,7 @@ mod tests {
         let upstream = upstream(port, &ca.pem_file());
         // The rest of the body is only sent once the first chunk got through,
         // so a layer that buffers the response makes this time out.
-        let (body, first) = time::timeout(FIRST_CHUNK_TIMEOUT, async {
+        let (body, first) = time::timeout(TEST_TIMEOUT, async {
             let response = request(upstream).await;
             assert_eq!(response.status(), StatusCode::OK);
             let mut body = response.into_body();
@@ -436,8 +482,20 @@ mod tests {
         let (listener, port) = listen().await;
         let server = ca.server("other.test");
         runtime::spawn(serve_tls(listener, server, Rc::default(), Rc::default())).detach();
+        let pem = ca.pem_file();
 
-        assert_handshake_fails(upstream(port, &ca.pem_file())).await;
+        let e = handshake_error(&upstream(port, &pem)).await;
+        assert!(
+            matches!(
+                e,
+                rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. }
+                )
+            ),
+            "{e:?}"
+        );
+        assert_proxy_fails(upstream(port, &pem)).await;
     }
 
     #[compio::test]
@@ -446,8 +504,14 @@ mod tests {
         let (listener, port) = listen().await;
         let server = other.server(NAME);
         runtime::spawn(serve_tls(listener, server, Rc::default(), Rc::default())).detach();
+        let pem = trusted.pem_file();
 
-        assert_handshake_fails(upstream(port, &trusted.pem_file())).await;
+        let e = handshake_error(&upstream(port, &pem)).await;
+        assert_eq!(
+            e,
+            rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+        );
+        assert_proxy_fails(upstream(port, &pem)).await;
     }
 
     #[compio::test]
@@ -467,8 +531,44 @@ mod tests {
         })
         .detach();
 
-        assert_handshake_fails(upstream(port, &ca.pem_file())).await;
+        let pem = ca.pem_file();
+
+        // Each attempt opens one connection, which starts with a handshake.
+        let e = handshake_error(&upstream(port, &pem)).await;
+        assert_eq!(
+            e,
+            rustls::Error::InvalidMessage(InvalidMessage::InvalidContentType)
+        );
         assert_eq!(*first_bytes.borrow(), [HANDSHAKE_RECORD]);
+        assert_proxy_fails(upstream(port, &pem)).await;
+        assert_eq!(*first_bytes.borrow(), [HANDSHAKE_RECORD; 2]);
+    }
+
+    #[compio::test]
+    async fn gives_up_on_a_silent_upstream_after_the_handshake_timeout() {
+        let ca = Ca::new("test CA");
+        let (listener, port) = listen().await;
+        runtime::spawn(async move {
+            // Holds the connection open without ever answering.
+            let _stream = listener.accept().await.unwrap();
+            future::pending::<()>().await
+        })
+        .detach();
+        let upstream = upstream(port, &ca.pem_file());
+
+        let start = Instant::now();
+        let network = network();
+        let connect = upstream.connect_with(&network, SHORT_HANDSHAKE_TIMEOUT);
+        let result = time::timeout(TEST_TIMEOUT, connect)
+            .await
+            .expect("the handshake timeout ends the attempt");
+        let Err(e) = result else {
+            panic!("the handshake succeeded");
+        };
+        assert!(start.elapsed() >= SHORT_HANDSHAKE_TIMEOUT, "{e:#}");
+        assert!(e.to_string().starts_with("TLS handshake with "), "{e:#}");
+        let kind = e.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::TimedOut), "{e:#}");
     }
 
     #[test]

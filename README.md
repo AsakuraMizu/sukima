@@ -47,7 +47,7 @@ Current scope: static IPv4 address on a single interface; reverse-proxy upstream
 ## Testing
 
 `sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
-The origin also serves the model-API mock over HTTPS with a certificate from a CA the lab makes for each run, so the `reverse-https-tcp` scenario exercises an `https://` upstream.
+In scenarios with an `https://` upstream, such as `reverse-https-tcp`, the origin serves the mock only over HTTPS, with a certificate from a CA the lab makes for the run.
 
 Build first, then run the lab (requires Docker):
 
