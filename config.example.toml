@@ -3,7 +3,9 @@ interface = "eth0"
 # sukima's own address on that interface, distinct from the host's, with the subnet's prefix length.
 address = "192.0.2.10/24"
 gateway = "192.0.2.1"
-# DNS servers sukima queries over its own stack, in turn.
+# DNS servers sukima queries over its own stack, in turn. Without it, the host's non-loopback IPv4
+# nameservers are read once at startup, from /run/systemd/resolve/resolv.conf or else
+# /etc/resolv.conf.
 dns = ["192.0.2.53"]
 
 # Endpoints for the harness: a loopback TCP address, a unix socket, or both. Each tells a
