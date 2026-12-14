@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     fs, io,
     net::{Ipv4Addr, SocketAddr},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
@@ -22,8 +23,11 @@ const HOST_RESOLV_CONFS: [&str; 2] = ["/run/systemd/resolve/resolv.conf", "/etc/
 pub struct Config {
     /// Interface the XDP program attaches to.
     pub interface: String,
-    /// sukima's own address and prefix on that interface.
+    /// sukima's address and prefix on that interface.
     pub address: Ipv4Cidr,
+    /// TCP and UDP ports reserved for sukima when sharing the host's address.
+    /// Without a range the address belongs exclusively to sukima.
+    pub shared_ports: Option<RangeInclusive<u16>>,
     pub gateway: Ipv4Addr,
     /// DNS servers sukima queries itself: those in the file, or else, if the
     /// resolver uses them, the host's, read once at startup.
@@ -54,6 +58,13 @@ impl Config {
             .address
             .parse()
             .map_err(|()| anyhow::anyhow!("address: expected a.b.c.d/len, got {}", file.address))?;
+        let shared_ports = match file.shared_ports.as_deref() {
+            Some(&[first, last]) if first != 0 && first <= last => Some(first..=last),
+            Some(_) => {
+                bail!("shared-ports: expected [first, last] with 1 <= first <= last <= 65535")
+            }
+            None => None,
+        };
         if file.listen.is_none() && file.socket.is_none() {
             bail!("listen, socket or both must be given");
         }
@@ -65,6 +76,7 @@ impl Config {
         Ok(Self {
             interface: file.interface,
             address,
+            shared_ports,
             gateway: file.gateway,
             dns,
             listen: file.listen,
@@ -87,6 +99,8 @@ impl Config {
 struct File {
     interface: String,
     address: String,
+    // TOML can silently truncate a sequence when decoding a fixed-size array.
+    shared_ports: Option<Vec<u16>>,
     gateway: Ipv4Addr,
     dns: Option<Vec<Ipv4Addr>>,
     listen: Option<SocketAddr>,
@@ -408,5 +422,38 @@ options edns0 trust-ad
     fn upstream_userinfo_is_rejected_without_echoing_it() {
         let e = Upstream::parse("ftp://user:secret@example.com/v1").unwrap_err();
         assert!(!format!("{e:#}").contains("secret"), "{e:#}");
+    }
+
+    fn parse_example(extra: &str) -> anyhow::Result<Config> {
+        let text = format!("{extra}\n{}", include_str!("../../config.example.toml"));
+        Config::validate(toml::from_str(&text)?, &[])
+    }
+
+    #[test]
+    fn shared_ports_are_optional_and_inclusive() {
+        assert_eq!(parse_example("").unwrap().shared_ports, None);
+        for (first, last) in [(1, 65535), (50000, 50000)] {
+            let config = parse_example(&format!("shared-ports = [{first}, {last}]")).unwrap();
+            assert_eq!(config.shared_ports, Some(first..=last));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_shared_ports() {
+        for ports in [
+            "[]",
+            "[1]",
+            "[1, 2, 3]",
+            "[0, 1]",
+            "[2, 1]",
+            "[1, 65536]",
+            "[-1, 5]",
+        ] {
+            let error = parse_example(&format!("shared-ports = {ports}")).unwrap_err();
+            assert!(
+                error.to_string().contains("shared-ports"),
+                "{ports}: {error}"
+            );
+        }
     }
 }

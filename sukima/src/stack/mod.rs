@@ -35,8 +35,8 @@ use crate::{config::Config, xsk::Detached};
 
 /// How often the stack tries to attach while it has no link.
 const ATTACH_RETRY: Duration = Duration::from_millis(200);
-/// Local ports of the stack's sockets: the dynamic port range of RFC 6335.
-const PORTS: RangeInclusive<u16> = 49152..=65535;
+/// Local ports with a dedicated address: the dynamic port range of RFC 6335.
+const DEFAULT_PORTS: RangeInclusive<u16> = 49152..=65535;
 
 /// Handle to the stack, shared by the driver and every stream on the single
 /// runtime thread.
@@ -53,18 +53,17 @@ pub struct Stack {
 impl Stack {
     /// Attaches sukima to the configured interface and opens the stack on it.
     pub fn start(config: &Config) -> anyhow::Result<Self> {
+        // The address-only XDP program would also take the host's traffic.
+        if config.shared_ports.is_some() {
+            anyhow::bail!("shared-ports requires port-aware XDP and shared ARP support");
+        }
         let link = Link::attach(&config.interface, config.address.address())?;
-        Ok(Self::new(config, link.device.mac(), Some(link), PORTS))
+        Ok(Self::new(config, link.device.mac(), Some(link)))
     }
 
-    /// Opens the stack with `mac` on `link`, or detached without one. Its
-    /// sockets take local ports from `ports`.
-    fn new(
-        config: &Config,
-        mac: EthernetAddress,
-        mut link: Option<Link>,
-        ports: RangeInclusive<u16>,
-    ) -> Self {
+    /// Opens the stack with `mac` on `link`, or detached without one.
+    fn new(config: &Config, mac: EthernetAddress, mut link: Option<Link>) -> Self {
+        let ports = config.shared_ports.clone().unwrap_or(DEFAULT_PORTS);
         assert!(
             *ports.start() > 0 && !ports.is_empty(),
             "invalid local port range {ports:?}"
@@ -111,6 +110,7 @@ impl Stack {
         let config = Config {
             interface: "sukima-test".into(),
             address: smoltcp::wire::Ipv4Cidr::new(Ipv4Addr::new(192, 0, 2, 10), 24),
+            shared_ports: Some(ports),
             gateway: Ipv4Addr::new(192, 0, 2, 1),
             dns: vec![],
             listen: None,
@@ -119,7 +119,7 @@ impl Stack {
             hosts: Default::default(),
             experiment: Default::default(),
         };
-        Self::new(&config, EthernetAddress([2, 0, 0, 0, 0, 1]), None, ports)
+        Self::new(&config, EthernetAddress([2, 0, 0, 0, 0, 1]), None)
     }
 
     /// Runs the stack: processes frames whenever an AF_XDP socket is readable,
