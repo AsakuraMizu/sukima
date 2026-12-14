@@ -8,6 +8,7 @@
 # https on port 443, with a certificate from a CA the lab makes for the run, and the mock itself
 # listens only on the origin's loopback, so such a run cannot pass over plaintext; sukima trusts
 # the CA through [experiment] upstream-ca, and curl through --cacert.
+# A shared scenario reserves ports in the host namespace and runs sukima on 192.0.2.2.
 
 # Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
 # proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.
@@ -46,6 +47,11 @@ probe = "--unix-socket {socket} --proxytunnel --proxy http://localhost http://ex
 [[scenarios]]
 name = "socks5-unix"
 probe = "--proxy socks5h://localhost{socket} http://example.com/v1/messages"
+
+[[scenarios]]
+name = "shared-unix"
+shared = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
 
 # Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
 # host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,

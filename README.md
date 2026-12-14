@@ -74,11 +74,12 @@ cargo build
 Useful flags:
 
 - `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`).
+- `--scenario shared-unix`: run the regular cases with the host and `sukima` sharing an IP.
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3`).
 
-Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
+Run `./sukima-lab/run.sh sukima-lab/shared.toml` for host ARP resolution, a cold gateway after address deletion, and a silent gateway MAC change. Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
 
 ## Workspace layout
 

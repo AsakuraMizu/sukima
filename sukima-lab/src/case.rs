@@ -103,6 +103,9 @@ fn default_upstream() -> String {
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
+    /// Share the host's IPv4 address and reserve a port range for sukima.
+    #[serde(default)]
+    shared: bool,
     /// Whether the lab runs in this scenario when given none.
     #[serde(default, rename = "default")]
     is_default: bool,
@@ -184,14 +187,15 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology = Topology::build(prefix, dir, &fixtures, scenario.origin()?)?;
+        let mut topology =
+            Topology::build(prefix, dir, &fixtures, scenario.origin()?, scenario.shared)?;
         let sukima_probe = scenario
             .probe
             .replace("{listen}", SUKIMA_LISTEN)
             .replace("{socket}", &topology.socket().display().to_string());
         topology.start_sukima(&env.sukima, &scenario.upstream)?;
         if let Some(script) = &self.apply {
-            topology.host.run(script).context("apply")?;
+            topology.apply(script).context("apply")?;
         }
         let cacert = topology
             .ca()
