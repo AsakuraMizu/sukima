@@ -17,7 +17,7 @@ harness ──(loopback TCP / Unix socket)──▶ sukima ingress ──▶ smo
   - `CONNECT` and SOCKS5 (`socks5h://` semantics, DNS resolved by `sukima`) open TCP tunnels to the requested target.
   - Plain HTTP forward proxying is rejected with `400 Bad Request`.
 - **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
-- **Reattachment**: the XDP attachment and AF_XDP sockets are tracked by interface name via netlink and rebuilt on interface replacement or queue-count changes without tearing down the userspace stack.
+- **Reattachment**: `sukima` tracks the interface by name via netlink. A receive queue count change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
 
 See [docs/design.md](docs/design.md) for system invariants, trade-offs, and known residual dependencies.
 
@@ -45,6 +45,8 @@ Log verbosity is controlled by `RUST_LOG` (default: `info`).
 Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
 
 ## Testing
+
+Run `cargo test` for the userspace tests and `cargo test -p sukima-ebpf --lib` for the packet classifier. Neither requires a network attachment.
 
 `sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
 In scenarios with an `https://` upstream, such as `reverse-https-tcp`, the origin serves the mock only over HTTPS, with a certificate from a CA the lab makes for the run.

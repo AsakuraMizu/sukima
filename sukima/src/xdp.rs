@@ -1,7 +1,7 @@
 //! Loading the XDP program that steals sukima's frames and attaching it to the
 //! interface.
 
-use std::{ffi::CString, net::Ipv4Addr, os::fd::BorrowedFd};
+use std::{net::Ipv4Addr, ops::RangeInclusive, os::fd::BorrowedFd};
 
 use anyhow::Context as _;
 use aya::{
@@ -18,10 +18,16 @@ pub struct Program(Ebpf);
 impl Program {
     /// Attaches in generic mode, which works on every driver and still runs
     /// before tc and netfilter.
-    pub fn attach(interface: &str, address: Ipv4Addr) -> anyhow::Result<Self> {
+    pub fn attach(
+        ifindex: u32,
+        address: Ipv4Addr,
+        shared_ports: Option<&RangeInclusive<u16>>,
+    ) -> anyhow::Result<Self> {
         let octets = address.octets();
+        let ports = shared_ports.map_or([0, 0], |range| [*range.start(), *range.end()]);
         let mut ebpf = EbpfLoader::new()
             .override_global("ADDRESS", &octets, true)
+            .override_global("SHARED_PORTS", &ports, true)
             .load(aya::include_bytes_aligned!(concat!(
                 env!("OUT_DIR"),
                 "/sukima"
@@ -33,8 +39,8 @@ impl Program {
             .try_into()?;
         program.load().context("verify XDP program")?;
         program
-            .attach(CString::new(interface)?.as_c_str(), XdpMode::Skb)
-            .with_context(|| format!("attach XDP program to {interface}"))?;
+            .attach(ifindex, XdpMode::Skb)
+            .with_context(|| format!("attach XDP program to interface {ifindex}"))?;
         Ok(Self(ebpf))
     }
 

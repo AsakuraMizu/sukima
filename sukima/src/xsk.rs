@@ -60,13 +60,16 @@ impl Device {
                 let (queue, ring) = match Queue::open(&name, id, multi_buffer) {
                     // Kernels before 6.6 reject the flag.
                     Err(e) if multi_buffer && e.kind() == io::ErrorKind::InvalidInput => {
+                        // A changing queue layout can also cause EINVAL. Only
+                        // report a missing feature if the fallback works.
+                        let single = Queue::open(&name, id, false)?;
                         warn!(
                             "{interface}: AF_XDP has no multi-buffer support (Linux < 6.6); \
                              received packets larger than a frame are dropped and left to \
                              retransmission"
                         );
                         multi_buffer = false;
-                        Queue::open(&name, id, multi_buffer)?
+                        single
                     }
                     opened => opened?,
                 };
@@ -99,7 +102,7 @@ impl Device {
 
     /// Returns the socket of each receive queue, for the XSKMAP and for
     /// readiness polling.
-    pub fn sockets(&self) -> impl Iterator<Item = (u32, BorrowedFd<'_>)> {
+    pub fn sockets(&self) -> impl ExactSizeIterator<Item = (u32, BorrowedFd<'_>)> {
         self.queues.iter().map(|q| {
             // SAFETY: the fd belongs to the queue's rings and stays open as
             // long as `self`.

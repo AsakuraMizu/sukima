@@ -33,7 +33,7 @@ use self::link::{Events, Link, Seen};
 pub use self::{tcp::TcpStream, udp::UdpSocket};
 use crate::{config::Config, xsk::Detached};
 
-/// How often the stack tries to attach while it has no link.
+/// How often the stack retries missing attachments or socket bindings.
 const ATTACH_RETRY: Duration = Duration::from_millis(200);
 /// Local ports with a dedicated address: the dynamic port range of RFC 6335.
 const DEFAULT_PORTS: RangeInclusive<u16> = 49152..=65535;
@@ -51,19 +51,9 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// Attaches sukima to the configured interface and opens the stack on it.
-    pub fn start(config: &Config) -> anyhow::Result<Self> {
-        // The address-only XDP program would also take the host's traffic.
-        if config.shared_ports.is_some() {
-            anyhow::bail!("shared-ports requires port-aware XDP and shared ARP support");
-        }
-        let link = Link::attach(&config.interface, config.address.address())?;
-        Ok(Self::new(config, link.device.mac(), Some(link)))
-    }
-
     /// Opens the stack with `mac` on `link`, or detached without one.
     fn new(config: &Config, mac: EthernetAddress, mut link: Option<Link>) -> Self {
-        let ports = config.shared_ports.clone().unwrap_or(DEFAULT_PORTS);
+        let ports = config.shared_ports.as_ref().unwrap_or(&DEFAULT_PORTS);
         assert!(
             *ports.start() > 0 && !ports.is_empty(),
             "invalid local port range {ports:?}"
@@ -71,8 +61,8 @@ impl Stack {
         let mut iface_config = IfaceConfig::new(mac.into());
         iface_config.random_seed = RandomState::new().hash_one(());
         let mut detached = Detached::default();
-        let mut iface = match &mut link {
-            Some(link) => Interface::new(iface_config, &mut link.device, Instant::ZERO),
+        let mut iface = match link.as_mut().and_then(|link| link.device.as_mut()) {
+            Some(device) => Interface::new(iface_config, device, Instant::ZERO),
             None => Interface::new(iface_config, &mut detached, Instant::ZERO),
         };
         iface.update_ip_addrs(|addrs| {
@@ -95,8 +85,8 @@ impl Stack {
                 detached,
                 sockets: SocketSet::new(vec![]),
                 closing: vec![],
-                next_tcp_port: random_port(&ports),
-                ports,
+                next_tcp_port: random_port(ports),
+                shared_ports: config.shared_ports.clone(),
                 epoch: std_time::Instant::now(),
             })),
             kick: Rc::default(),
@@ -129,14 +119,27 @@ impl Stack {
         let mut events = Events::open()?;
         loop {
             // PollFd owns what it polls, so it gets duplicates of the sockets.
-            let sockets = match &self.state.borrow().link {
-                Some(link) => link
-                    .device
+            let sockets = match self.state.borrow().device() {
+                Some(device) => device
                     .sockets()
                     .map(|(_, fd)| fd.try_clone_to_owned().and_then(PollFd::new))
                     .collect::<io::Result<Vec<_>>>()?,
                 None => vec![],
             };
+            // Keep the retry deadline across kicks and smoltcp timers.
+            // A transient sysfs error also needs a retry, even if the old
+            // sockets are still usable.
+            let needs_retry = sockets.is_empty() || self.state.borrow().attach_error.is_some();
+            let mut retry = pin!(
+                async {
+                    if needs_retry {
+                        time::sleep(ATTACH_RETRY).await
+                    } else {
+                        future::pending().await
+                    }
+                }
+                .fuse()
+            );
             let seen = loop {
                 let delay = self.poll();
                 let timer = async {
@@ -154,16 +157,7 @@ impl Stack {
                             .0
                     }
                 };
-                // Without sockets there is no link: try to attach again from
-                // time to time.
-                let retry = async {
-                    if sockets.is_empty() {
-                        time::sleep(ATTACH_RETRY).await
-                    } else {
-                        future::pending().await
-                    }
-                };
-                let (mut is_notified, mut is_retry_due) = (false, false);
+                let mut is_notified = false;
                 select! {
                     ready = pin!(frames.fuse()) => ready?,
                     () = pin!(self.kicked().fuse()) => {}
@@ -172,10 +166,7 @@ impl Stack {
                         ready?;
                         is_notified = true;
                     }
-                    () = pin!(retry.fuse()) => is_retry_due = true,
-                }
-                if is_retry_due {
-                    break Seen::default();
+                    () = retry => break Seen::default(),
                 }
                 if is_notified {
                     let state = self.state.borrow();
@@ -199,8 +190,8 @@ impl Stack {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         let now = Instant::from_micros(state.epoch.elapsed().as_micros() as i64);
-        match &mut state.link {
-            Some(link) => state.iface.poll(now, &mut link.device, &mut state.sockets),
+        match state.link.as_mut().and_then(|link| link.device.as_mut()) {
+            Some(device) => state.iface.poll(now, device, &mut state.sockets),
             None => state
                 .iface
                 .poll(now, &mut state.detached, &mut state.sockets),
@@ -235,9 +226,9 @@ struct State {
     iface: Interface,
     /// Interface sukima attaches to, by name, so that a replacement is found.
     interface: String,
-    /// sukima's own address, which the XDP program steals frames for.
+    /// The configured address, retained across interface replacements.
     address: Ipv4Addr,
-    /// None while the interface is gone or attaching to it failed.
+    /// The XDP attachment outlives individual AF_XDP bindings.
     link: Option<Link>,
     /// Why the last attempt to attach failed, so that a repeated failure is
     /// reported once.
@@ -248,14 +239,22 @@ struct State {
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_tcp_port: u16,
-    /// Local ports the stack's sockets may use.
-    ports: RangeInclusive<u16>,
+    /// The same reservation governs local sockets and every XDP attachment.
+    shared_ports: Option<RangeInclusive<u16>>,
     /// Start of smoltcp's time, on the monotonic clock so that steps of the
     /// wall clock do not move its timers.
     epoch: std_time::Instant,
 }
 
 impl State {
+    fn device(&self) -> Option<&crate::xsk::Device> {
+        self.link.as_ref()?.device.as_ref()
+    }
+
+    fn ports(&self) -> &RangeInclusive<u16> {
+        self.shared_ports.as_ref().unwrap_or(&DEFAULT_PORTS)
+    }
+
     /// Searches the range once, wrapping at its end. Each protocol reports
     /// only its own sockets' ports, so TCP and UDP can use the same number.
     fn free_port(&self, first: u16, port_of: impl Fn(&Socket<'_>) -> Option<u16>) -> Option<u16> {
@@ -264,8 +263,8 @@ impl State {
             .iter()
             .filter_map(|(_, socket)| port_of(socket))
             .collect();
-        (first..=*self.ports.end())
-            .chain(*self.ports.start()..first)
+        (first..=*self.ports().end())
+            .chain(*self.ports().start()..first)
             .find(|port| !used.contains(port))
     }
 }

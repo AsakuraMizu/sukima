@@ -1,11 +1,11 @@
 //! sukima's attachment to its interface: the XDP program and the AF_XDP sockets
-//! it feeds. The kernel announces changes to the interface over netlink, and
-//! the attachment is rebuilt whenever the interface it was made for is gone,
-//! while the stack and its connections stay.
+//! it feeds. A change in receive queues replaces only the sockets. Replacing
+//! the interface also replaces the program; the stack and its connections stay.
 
 use std::{
     io,
     net::Ipv4Addr,
+    ops::RangeInclusive,
     os::fd::{AsFd as _, OwnedFd},
 };
 
@@ -17,10 +17,12 @@ use netlink_packet_route::{
     link::{LinkAttribute, LinkMessage},
 };
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
+use smoltcp::wire::EthernetAddress;
 use tracing::{info, warn};
 
-use super::Stack;
+use super::{Stack, State};
 use crate::{
+    config::Config,
     xdp,
     xsk::{self, Device},
 };
@@ -29,92 +31,129 @@ use crate::{
 const NLMSG_ALIGNTO: usize = 4;
 
 pub(super) struct Link {
-    pub(super) device: Device,
-    /// Detaches when dropped.
-    _program: xdp::Program,
+    /// Absent between closing the old queues and binding their replacements.
+    pub(super) device: Option<Device>,
+    program: xdp::Program,
     pub(super) ifindex: u32,
-    queues: u32,
 }
 
 impl Link {
-    /// Attaches the XDP program to `interface` and opens AF_XDP sockets on all
-    /// its receive queues, stealing frames for `address`.
-    pub(super) fn attach(interface: &str, address: Ipv4Addr) -> anyhow::Result<Self> {
-        let ifindex =
-            read_ifindex(interface).with_context(|| format!("find interface {interface}"))?;
-        let mut program = xdp::Program::attach(interface, address)?;
+    /// Installs the classifier before opening any sockets.
+    fn attach(
+        ifindex: u32,
+        address: Ipv4Addr,
+        shared_ports: Option<&RangeInclusive<u16>>,
+    ) -> anyhow::Result<Self> {
+        let program = xdp::Program::attach(ifindex, address, shared_ports)?;
+        Ok(Self {
+            device: None,
+            program,
+            ifindex,
+        })
+    }
+
+    /// Binds every receive queue. Closing an AF_XDP socket removes its
+    /// XSKMAP entries, including on a partially failed registration.
+    fn bind(&mut self, interface: &str, address: Ipv4Addr) -> anyhow::Result<EthernetAddress> {
         let device = Device::open(interface)
             .with_context(|| format!("open AF_XDP sockets on {interface}"))?;
-        let mut queues = 0;
-        for (queue, fd) in device.sockets() {
-            program.register(queue, fd)?;
-            queues += 1;
-        }
-        info!(
-            "{address} on {interface} ({}, {queues} queues)",
-            device.mac()
+        anyhow::ensure!(
+            read_ifindex(interface)? == self.ifindex,
+            "{interface} replaced"
         );
-        Ok(Self {
-            device,
-            _program: program,
-            ifindex,
-            queues,
-        })
+        for (queue, fd) in device.sockets() {
+            self.program.register(queue, fd)?;
+        }
+        let mac = device.mac();
+        let queues = device.sockets().len();
+        info!("{address} on {interface} ({mac}, {queues} queues)");
+        self.device = Some(device);
+        Ok(mac)
     }
 }
 
 impl Stack {
-    /// Brings the attachment in line with the interface after `seen`: drops it
-    /// when the interface is gone or the device was deleted, replaced or
-    /// changed its queues, attaches when there is none, and follows a changed
-    /// MAC address.
+    /// Attaches sukima to the configured interface and opens the stack on it.
+    pub fn start(config: &Config) -> anyhow::Result<Self> {
+        // Shared ARP currently reaches only the host, not smoltcp.
+        if config.shared_ports.is_some() {
+            anyhow::bail!("shared-ports requires shared ARP support");
+        }
+        let interface = &config.interface;
+        let ifindex =
+            read_ifindex(interface).with_context(|| format!("find interface {interface}"))?;
+        let address = config.address.address();
+        let mut link = Link::attach(ifindex, address, config.shared_ports.as_ref())?;
+        let mac = link.bind(interface, address)?;
+        Ok(Self::new(config, mac, Some(link)))
+    }
+
+    /// Reconciles the attachment after releasing all readiness fd duplicates.
     pub(super) fn reconcile(&self, seen: Seen) {
         let mut state = self.state.borrow_mut();
-        let state = &mut *state;
-        let interface = &state.interface;
-        let ifindex = read_ifindex(interface).ok();
-        match (&state.link, ifindex) {
-            (None, None) => {}
-            (Some(_), None) => {
-                warn!("{interface} is gone");
-                state.link = None;
+        match state.refresh_link(seen) {
+            Ok(()) => state.attach_error = None,
+            Err(e) => {
+                let e = format!("{e:#}");
+                if state.attach_error.as_ref() != Some(&e) {
+                    warn!("attach to {}: {e}", state.interface);
+                }
+                state.attach_error = Some(e);
             }
-            (Some(link), Some(ifindex)) => {
-                if seen.is_deleted
-                    || ifindex != link.ifindex
-                    || xsk::count_queues(interface).ok() != Some(link.queues)
-                {
-                    // The kernel releases the old sockets' queues after they
-                    // close, so attaching again waits for the drive loop's
-                    // next attempt.
-                    info!("{interface} changed; attaching again");
-                    state.link = None;
-                } else if let Ok(mac) = xsk::read_mac(interface)
-                    && state.iface.hardware_addr() != mac.into()
-                {
-                    info!("{interface} changed its address to {mac}");
-                    state.iface.set_hardware_addr(mac.into());
-                }
-            }
-            (None, Some(_)) => match Link::attach(interface, state.address) {
-                Ok(link) => {
-                    state.iface.set_hardware_addr(link.device.mac().into());
-                    // The device may face other neighbors, the gateway among
-                    // them. Updating the addresses is the only way smoltcp
-                    // offers to flush its neighbor cache.
-                    state.iface.update_ip_addrs(|_| {});
-                    state.link = Some(link);
-                    state.attach_error = None;
-                }
-                Err(e) => {
-                    let e = format!("{e:#}");
-                    if state.attach_error.as_ref() != Some(&e) {
-                        warn!("attach to {interface}: {e}");
-                    }
-                    state.attach_error = Some(e);
-                }
-            },
         }
+    }
+}
+
+impl State {
+    fn refresh_link(&mut self, seen: Seen) -> anyhow::Result<()> {
+        let interface = &self.interface;
+        // A device can leave the namespace and come back with the same index.
+        if seen.is_deleted {
+            self.link = None;
+        }
+        let ifindex = match read_ifindex(interface) {
+            Ok(index) => index,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.link = None;
+                return Ok(());
+            }
+            Err(e) => return Err(e).with_context(|| format!("find interface {interface}")),
+        };
+        if let Some(link) = &self.link
+            && link.ifindex != ifindex
+        {
+            self.link = None;
+        }
+        let link = match &mut self.link {
+            Some(link) => link,
+            None => self.link.insert(Link::attach(
+                ifindex,
+                self.address,
+                self.shared_ports.as_ref(),
+            )?),
+        };
+        if let Some(device) = &link.device {
+            if xsk::count_queues(interface)? as usize != device.sockets().len() {
+                // The kernel may release queue bindings asynchronously. Keep
+                // XDP attached throughout the wait and any failed retries.
+                info!("{interface} queues changed; rebinding sockets");
+                link.device = None;
+                return Ok(());
+            }
+            let mac = xsk::read_mac(interface)?;
+            if self.iface.hardware_addr() != mac.into() {
+                info!("{interface} changed its address to {mac}");
+                self.iface.set_hardware_addr(mac.into());
+            }
+            return Ok(());
+        }
+
+        let mac = link.bind(interface, self.address)?;
+        self.iface.set_hardware_addr(mac.into());
+        // The device may face other neighbors, the gateway among them.
+        // Updating the addresses flushes smoltcp's neighbor cache.
+        self.iface.update_ip_addrs(|_| {});
+        Ok(())
     }
 }
 

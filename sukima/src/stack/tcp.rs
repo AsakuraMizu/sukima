@@ -45,8 +45,8 @@ impl Stack {
             socket
                 .connect(state.iface.context(), addr, local)
                 .map_err(io::Error::other)?;
-            state.next_tcp_port = if local == *state.ports.end() {
-                *state.ports.start()
+            state.next_tcp_port = if local == *state.ports().end() {
+                *state.ports().start()
             } else {
                 local + 1
             };
