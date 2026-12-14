@@ -1,0 +1,129 @@
+use super::{Action::*, *};
+
+const LOCAL: [u8; 4] = [192, 0, 2, 2];
+const OTHER: [u8; 4] = [192, 0, 2, 1];
+const PORTS: [u16; 2] = [50000, 50127];
+
+fn action(bytes: &[u8], ports: [u16; 2]) -> Action {
+    classify(bytes, LOCAL, ports)
+}
+
+fn packet(protocol: u8) -> [u8; 14 + 60 + 8 + 60 + 8] {
+    let mut frame = [0; 14 + 60 + 8 + 60 + 8];
+    frame[12..14].copy_from_slice(&ETH_P_IP);
+    let ip = &mut frame[14..];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&136u16.to_be_bytes());
+    ip[9] = protocol;
+    ip[12..16].copy_from_slice(&OTHER);
+    ip[16..20].copy_from_slice(&LOCAL);
+    frame
+}
+
+#[test]
+fn dedicated_address_owns_ipv4_and_arp_but_shared_arp_stays_with_host() {
+    let mut frame = packet(ICMP);
+    assert_eq!(action(&frame, [0, 0]), Redirect);
+    assert_eq!(action(&frame, PORTS), Pass);
+    frame[30..34].copy_from_slice(&OTHER);
+    assert_eq!(action(&frame, [0, 0]), Pass);
+    frame[12..14].copy_from_slice(&ETH_P_ARP);
+    frame[38..42].copy_from_slice(&LOCAL);
+    assert_eq!(action(&frame, [0, 0]), Redirect);
+    assert_eq!(action(&frame, PORTS), Pass);
+    assert_eq!(action(&frame[..41], [0, 0]), Pass);
+}
+
+#[test]
+fn matches_only_destination_ports_after_ip_options() {
+    for protocol in [TCP, UDP] {
+        let mut frame = packet(protocol);
+        frame[14] = 0x4f;
+        frame[20] = 0x40; // DF
+        frame[74..76].copy_from_slice(&50000u16.to_be_bytes());
+        for (port, expected) in [
+            (49999u16, Pass),
+            (50000, Redirect),
+            (50127, Redirect),
+            (50128, Pass),
+        ] {
+            frame[76..78].copy_from_slice(&port.to_be_bytes());
+            assert_eq!(action(&frame, PORTS), expected, "{protocol}: {port}");
+        }
+        frame[76..78].copy_from_slice(&65535u16.to_be_bytes());
+        assert_eq!(action(&frame, [65535, 65535]), Redirect);
+        frame[30..34].copy_from_slice(&OTHER);
+        assert_eq!(action(&frame, [65535, 65535]), Pass);
+    }
+}
+
+#[test]
+fn errors_match_the_quoted_source_with_independent_header_lengths() {
+    for protocol in [TCP, UDP] {
+        let mut frame = packet(ICMP);
+        frame[14] = 0x46;
+        // Outer IHL 24, ICMP 8, quoted IHL 60 and only 8 transport bytes.
+        frame[16..18].copy_from_slice(&100u16.to_be_bytes());
+        let frame = &mut frame[..114];
+        frame[46] = 0x4f;
+        frame[48..50].copy_from_slice(&1280u16.to_be_bytes());
+        frame[55] = protocol;
+        frame[58..62].copy_from_slice(&LOCAL);
+        frame[62..66].copy_from_slice(&OTHER);
+        frame[106..108].copy_from_slice(&50127u16.to_be_bytes());
+        for kind in [3, 4, 5, 11, 12] {
+            frame[38] = kind;
+            assert_eq!(action(frame, PORTS), Redirect, "{protocol}: {kind}");
+        }
+        frame[38] = 8;
+        assert_eq!(action(frame, PORTS), Pass);
+        frame[38] = 3;
+        frame[55] = ICMP;
+        assert_eq!(action(frame, PORTS), Pass);
+        frame[55] = protocol;
+        frame[58..62].copy_from_slice(&OTHER);
+        assert_eq!(action(frame, PORTS), Pass);
+        frame[58..62].copy_from_slice(&LOCAL);
+        frame[52] = 0x20; // Fragmented quote
+        assert_eq!(action(frame, PORTS), Drop);
+        frame[52] = 0;
+        frame[106..108].copy_from_slice(&443u16.to_be_bytes());
+        frame[108..110].copy_from_slice(&50000u16.to_be_bytes());
+        assert_eq!(action(frame, PORTS), Pass);
+    }
+}
+
+#[test]
+fn drops_fragments_only_for_shared_protocols_at_the_shared_address() {
+    for protocol in [TCP, UDP, ICMP, 47] {
+        let mut frame = packet(protocol);
+        for flags in [0x2000u16, 0x2001, 1] {
+            frame[20..22].copy_from_slice(&flags.to_be_bytes());
+            let expected = if protocol == 47 { Pass } else { Drop };
+            assert_eq!(action(&frame, PORTS), expected);
+            assert_eq!(action(&frame, [0, 0]), Redirect);
+        }
+        frame[30..34].copy_from_slice(&OTHER);
+        assert_eq!(action(&frame, PORTS), Pass);
+    }
+}
+
+#[test]
+fn never_reads_ports_from_padding_or_truncated_headers() {
+    let mut frame = packet(TCP);
+    frame[36..38].copy_from_slice(&50000u16.to_be_bytes());
+    assert_eq!(action(&frame[..37], PORTS), Drop);
+    frame[16..18].copy_from_slice(&20u16.to_be_bytes());
+    assert_eq!(action(&frame, PORTS), Drop);
+    frame[14] = 0x44;
+    assert_eq!(action(&frame, PORTS), Drop);
+
+    let mut frame = packet(ICMP);
+    frame[34] = 3;
+    frame[42..62].copy_from_slice(&packet(UDP)[14..34]);
+    frame[54..58].copy_from_slice(&LOCAL);
+    frame[62..64].copy_from_slice(&50000u16.to_be_bytes());
+    assert_eq!(action(&frame[..63], PORTS), Drop);
+    frame[16..18].copy_from_slice(&48u16.to_be_bytes());
+    assert_eq!(action(&frame, PORTS), Drop);
+}
