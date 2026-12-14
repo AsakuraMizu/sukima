@@ -2,8 +2,11 @@
 //!
 //! ```text
 //! host (sukima, curl) --eth0-- gw (router, DNS) --eth1-- origin (model API mock, example.com)
-//!  192.0.2.2, .10              192.0.2.1 / 198.51.100.1    198.51.100.2
+//!  192.0.2.2, .10              192.0.2.1 / 198.51.100.1    198.51.100.2 :80 http, :443 https
 //! ```
+//!
+//! The origin serves the mock over https with a certificate from a CA made for
+//! the run, which sukima and curl trust.
 
 use std::{
     fs,
@@ -13,8 +16,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
 
+/// The certificate of the CA that issued the origin's, in the case directory.
+pub const ORIGIN_CA: &str = "ca.pem";
+/// The origin's certificate, in the case directory.
+const ORIGIN_CERT: &str = "origin.pem";
+/// The origin's private key, in the case directory.
+const ORIGIN_KEY: &str = "origin.key";
+/// The origin's TLS terminator, which serves the mock over https, in the case
+/// directory.
+const TLS_TERMINATOR: &str = "tls-terminator.js";
 /// sukima's own address in the host's subnet.
 const SUKIMA_ADDRESS: &str = "192.0.2.10/24";
 /// sukima's TCP endpoint in the host.
@@ -57,8 +73,9 @@ pub struct Node {
 
 impl Topology {
     /// Builds the namespaces, links and services, and waits until the host
-    /// reaches the origin by name. `fixtures` holds the replies of the origin's
-    /// model API mock; `dir`, which must exist, receives configs and logs.
+    /// reaches the origin by name over http and https. `fixtures` holds the
+    /// replies of the origin's model API mock; `dir`, which must exist,
+    /// receives configs, certificates and logs.
     pub fn build(prefix: &str, dir: PathBuf, fixtures: &Path) -> anyhow::Result<Self> {
         let mut topology = Self {
             dir,
@@ -123,18 +140,58 @@ impl Topology {
         )?;
         t.children.push(mock);
 
-        wait("the origin to answer by name", || {
+        issue_origin_certificate(&t.dir)?;
+        fs::write(
+            t.dir.join(TLS_TERMINATOR),
+            include_str!("../tls-terminator.js"),
+        )?;
+        let path = |name: &str| {
+            let path = t.dir.join(name);
+            path.to_str()
+                .map(str::to_owned)
+                .with_context(|| format!("{} is not UTF-8", path.display()))
+        };
+        let (script, cert, key) = (path(TLS_TERMINATOR)?, path(ORIGIN_CERT)?, path(ORIGIN_KEY)?);
+        let ca = path(ORIGIN_CA)?;
+        let terminator = t.origin.spawn(
+            &[
+                "node",
+                &script,
+                "198.51.100.2",
+                "443",
+                &cert,
+                &key,
+                "198.51.100.2",
+                "80",
+            ],
+            &t.dir.join("tls-terminator.log"),
+        )?;
+        t.children.push(terminator);
+
+        wait("the origin to answer by name over http", || {
             Ok(t.host
                 .sh("curl -sf -o /dev/null -m 1 http://example.com/health")?
                 .status
                 .success())
         })?;
+        // The certificate may be wrong as well as the terminator late, so the
+        // last attempt's error, the first line of curl's, says which.
+        let mut error = String::new();
+        wait("the origin to answer by name over https", || {
+            let output = t.host.sh(&format!(
+                "curl -sSf -o /dev/null -m 1 --cacert {ca} https://example.com/health"
+            ))?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            error = stderr.lines().next().unwrap_or_default().to_owned();
+            Ok(output.status.success())
+        })
+        .map_err(|e| anyhow!("{e:#}: {error}"))?;
         Ok(topology)
     }
 
-    /// Starts sukima in the host and waits until both its endpoints accept
-    /// requests.
-    pub fn start_sukima(&mut self, binary: &Path) -> anyhow::Result<()> {
+    /// Starts sukima in the host, proxying to `upstream`, and waits until both
+    /// its endpoints accept requests.
+    pub fn start_sukima(&mut self, binary: &Path, upstream: &str) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
         let socket = self.dir.join(SUKIMA_SOCKET);
         fs::write(
@@ -146,9 +203,13 @@ gateway = "192.0.2.1"
 dns = ["192.0.2.1"]
 listen = "{SUKIMA_LISTEN}"
 socket = "{}"
-upstream = "http://example.com"
+upstream = "{upstream}"
+
+[experiment]
+upstream-ca = "{}"
 "#,
-                socket.display()
+                socket.display(),
+                self.dir.join(ORIGIN_CA).display(),
             ),
         )?;
         let log = self.dir.join(SUKIMA_LOG);
@@ -253,6 +314,33 @@ fn link(id: &str, (a, a_name): (&Node, &str), (b, b_name): (&Node, &str)) -> any
             .output()?;
         check(output, &format!("move {tmp} to {}:{name}", node.ns))?;
     }
+    Ok(())
+}
+
+/// Writes a CA's certificate and one it issued for example.com, with that
+/// one's key, into `dir`, shaped like those of a public CA and a web server.
+fn issue_origin_certificate(dir: &Path) -> anyhow::Result<()> {
+    let mut ca = CertificateParams::default();
+    ca.distinguished_name
+        .push(DnType::CommonName, "sukima-lab CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
+
+    let mut origin = CertificateParams::new(["example.com".to_owned()])?;
+    origin
+        .distinguished_name
+        .push(DnType::CommonName, "example.com");
+    origin.is_ca = IsCa::ExplicitNoCa;
+    origin.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    origin.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    origin.use_authority_key_identifier_extension = true;
+    let key = KeyPair::generate()?;
+    let cert = origin.signed_by(&key, &ca)?;
+
+    fs::write(dir.join(ORIGIN_CA), ca.pem())?;
+    fs::write(dir.join(ORIGIN_CERT), cert.pem())?;
+    fs::write(dir.join(ORIGIN_KEY), key.serialize_pem())?;
     Ok(())
 }
 

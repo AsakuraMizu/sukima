@@ -12,7 +12,8 @@ harness ──(loopback TCP / Unix socket)──▶ sukima ingress ──▶ smo
 ```
 
 - **Ingress**: listens on a loopback TCP address, a Unix socket, or both, and detects each connection's protocol from its opening bytes:
-  - Plain HTTP with a request path is reverse-proxied to `upstream` (e.g. `ANTHROPIC_BASE_URL`).
+  - Plain HTTP with a request path is reverse-proxied to `upstream` (e.g. `ANTHROPIC_BASE_URL`), over `http://` or `https://`.
+    `sukima` verifies an `https://` upstream against public root certificates built into the binary, never the host's certificate store, so certificates from private or enterprise CAs are not accepted.
   - `CONNECT` and SOCKS5 (`socks5h://` semantics, DNS resolved by `sukima`) open TCP tunnels to the requested target.
   - Plain HTTP forward proxying is rejected with `400 Bad Request`.
 - **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
@@ -41,11 +42,12 @@ sudo ./target/debug/sukima config.toml
 
 Log verbosity is controlled by `RUST_LOG` (default: `info`).
 
-Current scope: static IPv4 address on a single interface; `http://` reverse-proxy upstreams (use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
+Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
 
 ## Testing
 
 `sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
+The origin also serves the model-API mock over HTTPS with a certificate from a CA the lab makes for each run, so the `reverse-https-tcp` scenario exercises an `https://` upstream.
 
 Build first, then run the lab (requires Docker):
 
@@ -56,7 +58,7 @@ cargo build
 
 Useful flags:
 
-- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `connect-unix`).
+- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`).
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3`).

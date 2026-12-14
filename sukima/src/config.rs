@@ -98,9 +98,9 @@ struct File {
     experiment: Experiment,
 }
 
-/// Switches that replace parts of sukima's channel with the host's own, to
-/// measure what the host's configuration does to each part. They are for
-/// evaluating sukima, not for running it.
+/// Settings for evaluating sukima, not for running it: switches that replace
+/// parts of sukima's channel with the host's own, to measure what the host's
+/// configuration does to each part, and the CA of the lab's offline upstream.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Experiment {
@@ -108,6 +108,9 @@ pub struct Experiment {
     pub transport: Transport,
     #[serde(default)]
     pub resolver: Resolver,
+    /// PEM file of the CA certificates an https upstream is verified against,
+    /// instead of the built-in roots.
+    pub upstream_ca: Option<PathBuf>,
 }
 
 /// What carries outbound connections.
@@ -135,26 +138,49 @@ pub enum Resolver {
 /// Where reverse-proxied requests go.
 #[derive(Debug)]
 pub struct Upstream {
+    /// Name or address to connect to; for https, also the name the
+    /// certificate is verified for.
     pub host: String,
     pub port: u16,
     /// Value for the rewritten `Host` header.
     pub authority: HeaderValue,
+    /// Whether the upstream is https.
+    pub is_tls: bool,
 }
 
 impl Upstream {
     fn parse(s: &str) -> anyhow::Result<Self> {
         let uri: Uri = s.parse()?;
-        if uri.scheme_str() != Some("http") {
-            bail!("only http:// upstreams are supported, got {s}");
+        // Rejected before any message echoes the URL, which would leak the
+        // credentials into the logs.
+        if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+            bail!("must not carry userinfo");
         }
+        let (is_tls, default_port) = match uri.scheme_str() {
+            Some("http") => (false, 80),
+            Some("https") => (true, 443),
+            _ => bail!("expected an http:// or https:// URL, got {s}"),
+        };
         if uri.path_and_query().is_some_and(|p| p.as_str() != "/") {
             bail!("must not carry a path, got {s}");
         }
         let authority = uri.authority().context("missing host")?;
+        // Without userinfo, the host is followed by nothing or by the port,
+        // which the authority's own parser lets be signed, out of range or not
+        // a number at all.
+        let port = match &authority.as_str()[authority.host().len()..] {
+            "" => default_port,
+            rest => rest
+                .strip_prefix(':')
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse().ok())
+                .with_context(|| format!("invalid port, got {s}"))?,
+        };
         Ok(Self {
             host: authority.host().to_owned(),
-            port: authority.port_u16().unwrap_or(80),
+            port,
             authority: HeaderValue::from_str(authority.as_str())?,
+            is_tls,
         })
     }
 }
@@ -331,5 +357,53 @@ options edns0 trust-ad
 
         let config = Config::validate(file("[experiment]\nresolver = \"system\""), &[&missing]);
         assert!(config.unwrap().dns.is_empty());
+    }
+
+    #[test]
+    fn upstream_port_defaults_by_scheme_and_an_explicit_one_is_kept() {
+        let cases = [
+            ("https://api.test", 443, "api.test", true),
+            ("https://api.test:8443/", 8443, "api.test:8443", true),
+            ("http://api.test", 80, "api.test", false),
+            ("http://api.test:8080", 8080, "api.test:8080", false),
+            ("https://api.test:00443", 443, "api.test:00443", true),
+        ];
+        for (s, port, authority, is_tls) in cases {
+            let upstream = Upstream::parse(s).unwrap();
+            assert_eq!(upstream.host, "api.test", "{s}");
+            assert_eq!(upstream.port, port, "{s}");
+            assert_eq!(upstream.authority, authority, "{s}");
+            assert_eq!(upstream.is_tls, is_tls, "{s}");
+        }
+
+        let upstream = Upstream::parse("https://[::1]:8443").unwrap();
+        assert_eq!(upstream.host, "[::1]");
+        assert_eq!(upstream.port, 8443);
+        assert_eq!(upstream.authority, "[::1]:8443");
+    }
+
+    #[test]
+    fn upstream_rejects_other_schemes_paths_userinfo_and_bad_ports() {
+        for s in [
+            "ftp://example.com",
+            "example.com:443",
+            "/v1",
+            "https://example.com/v1",
+            "http://example.com/?q",
+            "https://user@example.com:443",
+            "https://example.com:65536",
+            "https://example.com:abc",
+            "https://example.com:",
+            "https://example.com:+443",
+            "https://[::1]:+443",
+        ] {
+            assert!(Upstream::parse(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn upstream_userinfo_is_rejected_without_echoing_it() {
+        let e = Upstream::parse("ftp://user:secret@example.com/v1").unwrap_err();
+        assert!(!format!("{e:#}").contains("secret"), "{e:#}");
     }
 }

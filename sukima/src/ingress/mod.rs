@@ -29,10 +29,8 @@ use compio::{
 use futures_util::future;
 use tracing::{debug, info, warn};
 
-use crate::{
-    config::Upstream,
-    network::{Network, Stream},
-};
+pub use self::reverse::Upstream;
+use crate::network::{Network, Stream};
 
 /// How long a client may take over its request: the bytes that tell its
 /// protocol, then a CONNECT head or the SOCKS5 negotiation. Connecting to the

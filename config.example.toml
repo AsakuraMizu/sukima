@@ -13,9 +13,9 @@ dns = ["192.0.2.53"]
 # (for e.g. ANTHROPIC_BASE_URL); HTTP CONNECT and SOCKS5 open a tunnel to the host the client names.
 listen = "127.0.0.1:7890"
 socket = "/run/sukima.sock"
-# Where reverse-proxied requests go; http:// only, without a path. Without it, such requests are
-# answered with 502.
-upstream = "http://relay.example.com:8080"
+# Where reverse-proxied requests go: an http:// or https:// URL without a path, such as
+# "http://relay.example.com:8080". Without it, such requests are answered with 502.
+upstream = "https://api.anthropic.com"
 
 # Static name resolution, consulted before the resolver.
 [hosts]

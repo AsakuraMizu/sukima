@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{SUKIMA_LISTEN, SUKIMA_SOCKET, Topology};
+use crate::topology::{ORIGIN_CA, SUKIMA_LISTEN, SUKIMA_SOCKET, Topology};
 
 /// Claude Messages endpoint of the origin's model API mock.
 const MESSAGES: &str = "/v1/messages";
@@ -91,6 +91,10 @@ struct File {
     cases: Vec<Case>,
 }
 
+fn default_upstream() -> String {
+    "http://example.com".to_owned()
+}
+
 /// How the client reaches sukima.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +103,10 @@ pub struct Scenario {
     /// Whether the lab runs in this scenario when given none.
     #[serde(default, rename = "default")]
     is_default: bool,
+    /// The origin as sukima's `upstream`; the direct request goes to the same
+    /// endpoint.
+    #[serde(default = "default_upstream")]
+    upstream: String,
     /// curl arguments that send the request to the origin through sukima.
     /// `{listen}` and `{socket}` stand for sukima's TCP and unix socket
     /// endpoints.
@@ -163,17 +171,19 @@ impl Case {
             .probe
             .replace("{listen}", SUKIMA_LISTEN)
             .replace("{socket}", &dir.join(SUKIMA_SOCKET).display().to_string());
+        let ca = dir.join(ORIGIN_CA);
 
         let mut topology = Topology::build(prefix, dir, &fixtures)?;
-        topology.start_sukima(&env.sukima)?;
+        topology.start_sukima(&env.sukima, &scenario.upstream)?;
         if let Some(script) = &self.apply {
             topology.host.run(script).context("apply")?;
         }
         let probe = |target: &str| -> anyhow::Result<Probe> {
             let script = format!(
-                "curl -sSf -m {} -H 'content-type: application/json' -H 'anthropic-version: \
-                 2023-06-01' --data-binary @{} {target}",
+                "curl -sSf -m {} --cacert {} -H 'content-type: application/json' -H \
+                 'anthropic-version: 2023-06-01' --data-binary @{} {target}",
                 env.timeout.as_secs_f64(),
+                ca.display(),
                 request.display()
             );
             let output = topology.host.sh(&script)?;
@@ -187,8 +197,9 @@ impl Case {
                 Ok(())
             })
         };
+        let direct_target = format!("{}{MESSAGES}", scenario.upstream.trim_end_matches('/'));
         thread::scope(|s| {
-            let direct = s.spawn(|| probe(&format!("http://example.com{MESSAGES}")));
+            let direct = s.spawn(|| probe(&direct_target));
             let sukima = probe(&sukima_probe)?;
             Ok(Paths {
                 direct: direct.join().expect("probe thread")?,

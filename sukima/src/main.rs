@@ -27,10 +27,15 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .context("usage: sukima <config.toml>")?;
     let config = Config::load(Path::new(&path))?;
+    let upstream = config
+        .upstream
+        .as_ref()
+        .map(|upstream| ingress::Upstream::new(upstream, config.experiment.upstream_ca.as_deref()))
+        .transpose()?;
 
     let network = Rc::new(Network::new(&config)?);
     select! {
         r = pin!(network.drive().fuse()) => r.context("network stack"),
-        r = pin!(ingress::serve(config.listen, config.socket, config.upstream, network.clone()).fuse()) => r,
+        r = pin!(ingress::serve(config.listen, config.socket, upstream, network.clone()).fuse()) => r,
     }
 }
