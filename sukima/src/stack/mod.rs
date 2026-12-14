@@ -8,6 +8,7 @@ mod udp;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     future::poll_fn,
     hash::{BuildHasher as _, RandomState},
     io,
@@ -23,6 +24,7 @@ use compio::{runtime::fd::PollFd, time};
 use futures_util::{FutureExt as _, future, select};
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
+    socket::Socket,
     time::Instant,
     wire::{EthernetAddress, IpCidr},
 };
@@ -67,9 +69,8 @@ impl Stack {
             *ports.start() > 0 && !ports.is_empty(),
             "invalid local port range {ports:?}"
         );
-        let seed = RandomState::new().hash_one(());
         let mut iface_config = IfaceConfig::new(mac.into());
-        iface_config.random_seed = seed;
+        iface_config.random_seed = RandomState::new().hash_one(());
         let mut detached = Detached::default();
         let mut iface = match &mut link {
             Some(link) => Interface::new(iface_config, &mut link.device, Instant::ZERO),
@@ -95,7 +96,7 @@ impl Stack {
                 detached,
                 sockets: SocketSet::new(vec![]),
                 closing: vec![],
-                next_port: tcp::first_port(seed, &ports),
+                next_tcp_port: random_port(&ports),
                 ports,
                 epoch: std_time::Instant::now(),
             })),
@@ -246,12 +247,34 @@ struct State {
     sockets: SocketSet<'static>,
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
-    next_port: u16,
+    next_tcp_port: u16,
     /// Local ports the stack's sockets may use.
     ports: RangeInclusive<u16>,
     /// Start of smoltcp's time, on the monotonic clock so that steps of the
     /// wall clock do not move its timers.
     epoch: std_time::Instant,
+}
+
+impl State {
+    /// Searches the range once, wrapping at its end. Each protocol reports
+    /// only its own sockets' ports, so TCP and UDP can use the same number.
+    fn free_port(&self, first: u16, port_of: impl Fn(&Socket<'_>) -> Option<u16>) -> Option<u16> {
+        let used: HashSet<_> = self
+            .sockets
+            .iter()
+            .filter_map(|(_, socket)| port_of(socket))
+            .collect();
+        (first..=*self.ports.end())
+            .chain(*self.ports.start()..first)
+            .find(|port| !used.contains(port))
+    }
+}
+
+/// Picks a starting port in the inclusive range.
+fn random_port(ports: &RangeInclusive<u16>) -> u16 {
+    let len = u64::from(ports.end() - ports.start()) + 1;
+    let offset = RandomState::new().hash_one(()) % len;
+    ports.start() + offset as u16
 }
 
 /// Wakes the driver when a socket has new work for the stack outside of

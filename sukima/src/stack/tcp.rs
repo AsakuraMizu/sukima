@@ -1,13 +1,17 @@
 //! TCP connections over the stack: opening them, their byte streams, and
 //! removing them once closed.
 
-use std::{future::poll_fn, io, net::SocketAddrV4, ops::RangeInclusive, rc::Rc, task::Poll};
+use std::{future::poll_fn, io, net::SocketAddrV4, rc::Rc, task::Poll};
 
 use compio::{
     buf::{BufResult, IoBuf, IoBufMut},
     io::{AsyncRead, AsyncWrite, util::Splittable},
 };
-use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration};
+use smoltcp::{
+    iface::SocketHandle,
+    socket::{Socket as AnySocket, tcp},
+    time::Duration,
+};
 
 use super::{Stack, State};
 
@@ -18,24 +22,34 @@ const BUFFER_SIZE: usize = 64 * 1024;
 
 impl Stack {
     /// Opens a TCP connection to `addr`.
+    ///
+    /// Returns [`io::ErrorKind::AddrInUse`] if all local TCP ports are taken,
+    /// including those still in `TIME_WAIT`.
     pub async fn connect(&self, addr: SocketAddrV4) -> io::Result<TcpStream> {
         let handle = {
             let mut state = self.state.borrow_mut();
             let state = &mut *state;
+            let local = state
+                .free_port(state.next_tcp_port, |socket| match socket {
+                    AnySocket::Tcp(s) => s.local_endpoint().map(|endpoint| endpoint.port),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrInUse, "every local TCP port is in use")
+                })?;
             let mut socket = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
                 tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
             );
             socket.set_timeout(Some(CONNECT_TIMEOUT));
-            let local = state.next_port;
-            state.next_port = if local == *state.ports.end() {
+            socket
+                .connect(state.iface.context(), addr, local)
+                .map_err(io::Error::other)?;
+            state.next_tcp_port = if local == *state.ports.end() {
                 *state.ports.start()
             } else {
                 local + 1
             };
-            socket
-                .connect(state.iface.context(), addr, local)
-                .map_err(io::Error::other)?;
             state.sockets.add(socket)
         };
         self.kick();
@@ -197,26 +211,130 @@ impl Drop for Socket {
     }
 }
 
-/// Returns the local port the first outbound connection uses, picked from
-/// `ports` by `seed`.
-pub(super) fn first_port(seed: u64, ports: &RangeInclusive<u16>) -> u16 {
-    let len = u64::from(ports.end() - ports.start()) + 1;
-    ports.start() + (seed % len) as u16
-}
-
 /// Removes closed sockets whose connection is gone, and resets those that keep
 /// receiving data nobody will read.
 pub(super) fn reap(state: &mut State) {
     state.closing.retain(|&handle| {
         let socket = state.sockets.get_mut::<tcp::Socket>(handle);
-        let is_gone = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-        if is_gone {
+        if socket.state() == tcp::State::Closed {
             state.sockets.remove(handle);
-        } else if socket.recv_queue() > 0 {
+            return false;
+        }
+        // Keep the tuple reserved until smoltcp's TIME_WAIT timer expires,
+        // even if the application dropped the stream with unread data.
+        if socket.state() != tcp::State::TimeWait && socket.recv_queue() > 0 {
             // The reset goes out on the next poll, and the socket is removed
             // after it.
             socket.abort();
         }
-        !is_gone
+        true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use futures_util::FutureExt as _;
+    use smoltcp::{
+        phy::{Loopback, Medium},
+        time::Instant,
+    };
+
+    use super::*;
+
+    fn assert_exhausted(stack: &Stack, addr: SocketAddrV4) {
+        let error = stack
+            .connect(addr)
+            .now_or_never()
+            .expect("port exhaustion must fail immediately")
+            .err()
+            .expect("the port range is exhausted");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn concurrent_connects_skip_occupied_ports_after_wraparound() {
+        let stack = Stack::detached(65534..=65535);
+        let addr = "192.0.2.1:443".parse().unwrap();
+        let mut first = pin!(stack.connect(addr));
+        let mut second = Box::pin(stack.connect(addr));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_exhausted(&stack, addr);
+        let _dns = stack.bind_udp().expect("UDP has its own port space");
+
+        // The next allocation starts at the first connection's port. Only
+        // the second one is free once its pending connect is cancelled.
+        drop(second);
+        stack.poll();
+        let mut replacement = pin!(stack.connect(addr));
+        assert!(replacement.as_mut().now_or_never().is_none());
+        let mut ports: Vec<_> = stack
+            .state
+            .borrow()
+            .sockets
+            .iter()
+            .filter_map(|(_, socket)| match socket {
+                AnySocket::Tcp(s) => Some(s.local_endpoint().unwrap().port),
+                _ => None,
+            })
+            .collect();
+        ports.sort_unstable();
+        assert_eq!(ports, [65534, 65535]);
+        assert_exhausted(&stack, addr);
+    }
+
+    #[test]
+    fn active_close_holds_the_port_until_time_wait_expires() {
+        let stack = Stack::detached(50000..=50000);
+        let addr = SocketAddrV4::new(stack.state.borrow().address, 443);
+        let buffer = || tcp::SocketBuffer::new(vec![0; 1024]);
+        let mut peer = tcp::Socket::new(buffer(), buffer());
+        peer.listen(addr.port()).unwrap();
+        let peer = stack.state.borrow_mut().sockets.add(peer);
+
+        // Drive a real handshake and FIN exchange entirely in memory.
+        let mut device = Loopback::new(Medium::Ethernet);
+        let mut now = Instant::ZERO;
+        let mut drive_until = |expected| {
+            let state = &mut *stack.state.borrow_mut();
+            let deadline = now + Duration::from_secs(3);
+            while state.sockets.get::<tcp::Socket>(peer).state() != expected {
+                assert!(now < deadline, "peer did not reach {expected}");
+                state.iface.poll(now, &mut device, &mut state.sockets);
+                reap(state);
+                now += Duration::from_millis(50);
+            }
+        };
+        let mut connect = pin!(stack.connect(addr));
+        assert!(connect.as_mut().now_or_never().is_none());
+        drive_until(tcp::State::Established);
+        let stream = connect.now_or_never().unwrap().unwrap();
+        let client = stream.0.handle;
+        assert_exhausted(&stack, addr);
+        drop(stream);
+        drive_until(tcp::State::CloseWait);
+        stack
+            .state
+            .borrow_mut()
+            .sockets
+            .get_mut::<tcp::Socket>(peer)
+            .close();
+        drive_until(tcp::State::Closed);
+        assert_exhausted(&stack, addr);
+
+        {
+            let state = &mut *stack.state.borrow_mut();
+            assert_eq!(
+                state.sockets.get::<tcp::Socket>(client).state(),
+                tcp::State::TimeWait
+            );
+            let expiry = state.iface.poll_at(now, &state.sockets).unwrap();
+            assert!(expiry > now);
+            state.iface.poll(expiry, &mut device, &mut state.sockets);
+            reap(state);
+        }
+        assert!(stack.connect(addr).now_or_never().is_none());
+    }
 }

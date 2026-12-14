@@ -1,23 +1,16 @@
 //! UDP sockets over the stack, each bound to a free local port of the stack's
 //! range until it is dropped.
 
-use std::{
-    future::poll_fn,
-    hash::{BuildHasher as _, RandomState},
-    io,
-    net::SocketAddrV4,
-    ops::RangeInclusive,
-    task::Poll,
-};
+use std::{future::poll_fn, io, net::SocketAddrV4, task::Poll};
 
 use compio::buf::{BufResult, IoBuf, IoBufMut};
 use smoltcp::{
-    iface::{SocketHandle, SocketSet},
+    iface::SocketHandle,
     socket::{Socket as AnySocket, udp},
     wire::IpAddress,
 };
 
-use super::Stack;
+use super::{Stack, random_port};
 
 /// Datagrams each direction of a socket may queue.
 const PACKETS: usize = 8;
@@ -31,9 +24,14 @@ impl Stack {
     /// taken by another UDP socket.
     pub fn bind_udp(&self) -> io::Result<UdpSocket> {
         let mut state = self.state.borrow_mut();
-        let port = free_port(&state.sockets, &state.ports).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AddrInUse, "every local UDP port is in use")
-        })?;
+        let port = state
+            .free_port(random_port(&state.ports), |socket| match socket {
+                AnySocket::Udp(s) => Some(s.endpoint().port),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrInUse, "every local UDP port is in use")
+            })?;
         let mut socket = udp::Socket::new(buffer(), buffer());
         socket
             .bind(port)
@@ -127,23 +125,6 @@ fn buffer() -> udp::PacketBuffer<'static> {
         vec![udp::PacketMetadata::EMPTY; PACKETS],
         vec![0; BUFFER_SIZE],
     )
-}
-
-/// Returns a port of `ports` that no UDP socket in `sockets` is bound to,
-/// searching from a random one.
-fn free_port(sockets: &SocketSet<'_>, ports: &RangeInclusive<u16>) -> Option<u16> {
-    let used: Vec<u16> = sockets
-        .iter()
-        .filter_map(|(_, socket)| match socket {
-            AnySocket::Udp(socket) => Some(socket.endpoint().port),
-            _ => None,
-        })
-        .collect();
-    let len = u32::from(ports.end() - ports.start()) + 1;
-    let first = (RandomState::new().hash_one(()) % u64::from(len)) as u32;
-    (0..len)
-        .map(|i| ports.start() + ((first + i) % len) as u16)
-        .find(|port| !used.contains(port))
 }
 
 #[cfg(test)]
