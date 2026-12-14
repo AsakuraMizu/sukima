@@ -14,9 +14,11 @@ use compio::{
     io::{AsyncRead, AsyncWrite, util::Splittable},
     net::{self as kernel, ToSocketAddrsAsync as _},
 };
+use tracing::debug;
 
 use crate::{
     config::{self, Config},
+    dns,
     stack::{self, Stack},
 };
 
@@ -41,7 +43,10 @@ impl Network {
         Ok(Self {
             hosts: config.hosts.clone(),
             resolver: match experiment.resolver {
-                config::Resolver::Sukima => Resolver::Sukima(stack()),
+                config::Resolver::Sukima => Resolver::Sukima {
+                    stack: stack(),
+                    servers: config.dns.clone(),
+                },
                 config::Resolver::System => Resolver::System,
             },
             transport: match experiment.transport {
@@ -77,7 +82,13 @@ impl Network {
             return Ok(addr);
         }
         match &self.resolver {
-            Resolver::Sukima(stack) => stack.resolve(host).await,
+            Resolver::Sukima { stack, servers } => {
+                let answer = dns::resolve(|| stack.bind_udp(), servers, host)
+                    .await
+                    .map_err(|e| io::Error::new(e.kind(), format!("resolve {host}: {e}")))?;
+                debug!("resolved {host} to {:?} for {:?}", answer.addrs, answer.ttl);
+                Ok(answer.addrs[0])
+            }
             Resolver::System => (host, 0)
                 .to_socket_addrs_async()
                 .await?
@@ -92,7 +103,10 @@ impl Network {
 
 enum Resolver {
     /// The configured DNS servers, queried over sukima's stack.
-    Sukima(Stack),
+    Sukima {
+        stack: Stack,
+        servers: Vec<Ipv4Addr>,
+    },
     /// The host's resolver.
     System,
 }

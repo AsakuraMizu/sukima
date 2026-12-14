@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use http::{HeaderValue, Uri};
 use serde::Deserialize;
-use smoltcp::{config::DNS_MAX_SERVER_COUNT, wire::Ipv4Cidr};
+use smoltcp::wire::Ipv4Cidr;
 
 #[derive(Debug)]
 pub struct Config {
@@ -42,9 +42,6 @@ impl Config {
             .address
             .parse()
             .map_err(|()| anyhow::anyhow!("address: expected a.b.c.d/len, got {}", file.address))?;
-        if file.dns.len() > DNS_MAX_SERVER_COUNT {
-            bail!("dns: at most {DNS_MAX_SERVER_COUNT} servers are supported");
-        }
         if file.listen.is_none() && file.socket.is_none() {
             bail!("listen, socket or both must be given");
         }

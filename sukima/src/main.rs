@@ -3,6 +3,7 @@
 //! untouched by the host's network configuration.
 
 mod config;
+mod dns;
 mod ingress;
 mod network;
 mod stack;

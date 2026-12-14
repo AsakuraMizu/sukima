@@ -1,10 +1,10 @@
 //! sukima's own TCP/IP stack: smoltcp on the AF_XDP device. [`Stack::drive`]
-//! runs it; the attachment to the interface, TCP connections and DNS queries
+//! runs it; the attachment to the interface, TCP connections and UDP sockets
 //! live in the submodules.
 
-mod dns;
 mod link;
 mod tcp;
+mod udp;
 
 use std::{
     cell::{Cell, RefCell},
@@ -12,6 +12,7 @@ use std::{
     hash::{BuildHasher as _, RandomState},
     io,
     net::Ipv4Addr,
+    ops::RangeInclusive,
     pin::pin,
     rc::Rc,
     task::{Poll, Waker},
@@ -23,15 +24,17 @@ use futures_util::{FutureExt as _, future, select};
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
     time::Instant,
-    wire::IpCidr,
+    wire::{EthernetAddress, IpCidr},
 };
 
 use self::link::{Events, Link, Seen};
-pub use self::tcp::TcpStream;
+pub use self::{tcp::TcpStream, udp::UdpSocket};
 use crate::{config::Config, xsk::Detached};
 
 /// How often the stack tries to attach while it has no link.
 const ATTACH_RETRY: Duration = Duration::from_millis(200);
+/// Local ports of the stack's sockets: the dynamic port range of RFC 6335.
+const PORTS: RangeInclusive<u16> = 49152..=65535;
 
 /// Handle to the stack, shared by the driver and every stream on the single
 /// runtime thread.
@@ -48,11 +51,30 @@ pub struct Stack {
 impl Stack {
     /// Attaches sukima to the configured interface and opens the stack on it.
     pub fn start(config: &Config) -> anyhow::Result<Self> {
-        let mut link = Link::attach(&config.interface, config.address.address())?;
+        let link = Link::attach(&config.interface, config.address.address())?;
+        Ok(Self::new(config, link.device.mac(), Some(link), PORTS))
+    }
+
+    /// Opens the stack with `mac` on `link`, or detached without one. Its
+    /// sockets take local ports from `ports`.
+    fn new(
+        config: &Config,
+        mac: EthernetAddress,
+        mut link: Option<Link>,
+        ports: RangeInclusive<u16>,
+    ) -> Self {
+        assert!(
+            *ports.start() > 0 && !ports.is_empty(),
+            "invalid local port range {ports:?}"
+        );
         let seed = RandomState::new().hash_one(());
-        let mut iface_config = IfaceConfig::new(link.device.mac().into());
+        let mut iface_config = IfaceConfig::new(mac.into());
         iface_config.random_seed = seed;
-        let mut iface = Interface::new(iface_config, &mut link.device, Instant::ZERO);
+        let mut detached = Detached::default();
+        let mut iface = match &mut link {
+            Some(link) => Interface::new(iface_config, &mut link.device, Instant::ZERO),
+            None => Interface::new(iface_config, &mut detached, Instant::ZERO),
+        };
         iface.update_ip_addrs(|addrs| {
             addrs
                 .push(IpCidr::Ipv4(config.address))
@@ -63,24 +85,40 @@ impl Stack {
             .add_default_ipv4_route(config.gateway)
             .expect("one route fits");
 
-        let mut sockets = SocketSet::new(vec![]);
-        let dns = sockets.add(dns::socket(&config.dns));
-        Ok(Self {
+        Self {
             state: Rc::new(RefCell::new(State {
                 iface,
                 interface: config.interface.clone(),
                 address: config.address.address(),
-                link: Some(link),
+                link,
                 attach_error: None,
-                detached: Detached::default(),
-                sockets,
-                dns,
+                detached,
+                sockets: SocketSet::new(vec![]),
                 closing: vec![],
-                next_port: tcp::first_port(seed),
+                next_port: tcp::first_port(seed, &ports),
+                ports,
                 epoch: std_time::Instant::now(),
             })),
             kick: Rc::default(),
-        })
+        }
+    }
+
+    /// Opens a stack that never attaches to an interface, for tests of its
+    /// sockets.
+    #[cfg(test)]
+    pub fn detached(ports: RangeInclusive<u16>) -> Self {
+        let config = Config {
+            interface: "sukima-test".into(),
+            address: smoltcp::wire::Ipv4Cidr::new(Ipv4Addr::new(192, 0, 2, 10), 24),
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            dns: vec![],
+            listen: None,
+            socket: None,
+            upstream: None,
+            hosts: Default::default(),
+            experiment: Default::default(),
+        };
+        Self::new(&config, EthernetAddress([2, 0, 0, 0, 0, 1]), None, ports)
     }
 
     /// Runs the stack: processes frames whenever an AF_XDP socket is readable,
@@ -206,10 +244,11 @@ struct State {
     /// Device the stack runs on while there is no link.
     detached: Detached,
     sockets: SocketSet<'static>,
-    dns: SocketHandle,
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_port: u16,
+    /// Local ports the stack's sockets may use.
+    ports: RangeInclusive<u16>,
     /// Start of smoltcp's time, on the monotonic clock so that steps of the
     /// wall clock do not move its timers.
     epoch: std_time::Instant,

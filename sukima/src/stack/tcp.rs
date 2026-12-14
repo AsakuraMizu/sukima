@@ -15,8 +15,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a closed connection may linger in FIN states before it is aborted.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUFFER_SIZE: usize = 64 * 1024;
-/// Local ports of outbound connections: the dynamic port range of RFC 6335.
-const PORTS: RangeInclusive<u16> = 49152..=65535;
 
 impl Stack {
     /// Opens a TCP connection to `addr`.
@@ -30,8 +28,8 @@ impl Stack {
             );
             socket.set_timeout(Some(CONNECT_TIMEOUT));
             let local = state.next_port;
-            state.next_port = if local == *PORTS.end() {
-                *PORTS.start()
+            state.next_port = if local == *state.ports.end() {
+                *state.ports.start()
             } else {
                 local + 1
             };
@@ -200,10 +198,10 @@ impl Drop for Socket {
 }
 
 /// Returns the local port the first outbound connection uses, picked from
-/// [`PORTS`] by `seed`.
-pub(super) fn first_port(seed: u64) -> u16 {
-    let len = u64::from(PORTS.end() - PORTS.start()) + 1;
-    PORTS.start() + (seed % len) as u16
+/// `ports` by `seed`.
+pub(super) fn first_port(seed: u64, ports: &RangeInclusive<u16>) -> u16 {
+    let len = u64::from(ports.end() - ports.start()) + 1;
+    ports.start() + (seed % len) as u16
 }
 
 /// Removes closed sockets whose connection is gone, and resets those that keep

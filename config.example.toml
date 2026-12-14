@@ -3,7 +3,7 @@ interface = "eth0"
 # sukima's own address on that interface, distinct from the host's, with the subnet's prefix length.
 address = "192.0.2.10/24"
 gateway = "192.0.2.1"
-# DNS servers sukima queries over its own stack; at most 4.
+# DNS servers sukima queries over its own stack, in turn.
 dns = ["192.0.2.53"]
 
 # Endpoints for the harness: a loopback TCP address, a unix socket, or both. Each tells a
