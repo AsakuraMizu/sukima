@@ -2,6 +2,7 @@
 //! runs it; the attachment to the interface, TCP connections and UDP sockets
 //! live in the submodules.
 
+mod arp;
 mod link;
 mod tcp;
 mod udp;
@@ -80,6 +81,7 @@ impl Stack {
                 iface,
                 interface: config.interface.clone(),
                 address: config.address.address(),
+                gateway: config.gateway,
                 link,
                 attach_error: None,
                 detached,
@@ -112,24 +114,26 @@ impl Stack {
         Self::new(&config, EthernetAddress([2, 0, 0, 0, 0, 1]), None)
     }
 
-    /// Runs the stack: processes frames whenever an AF_XDP socket is readable,
-    /// a stream kicks it, or a smoltcp timer expires, and keeps the attachment
-    /// in line with the interface. Returns only on error.
+    /// Runs the stack on incoming frames, socket activity and timer expiry,
+    /// keeping the attachment in line with the interface. Returns only on
+    /// error.
     pub async fn drive(&self) -> io::Result<()> {
         let mut events = Events::open()?;
         loop {
-            // PollFd owns what it polls, so it gets duplicates of the sockets.
-            let sockets = match self.state.borrow().device() {
-                Some(device) => device
-                    .sockets()
-                    .map(|(_, fd)| fd.try_clone_to_owned().and_then(PollFd::new))
-                    .collect::<io::Result<Vec<_>>>()?,
-                None => vec![],
-            };
+            // PollFd owns what it polls. Duplicate descriptors so the stack
+            // isn't borrowed across the wait.
+            let inputs = self
+                .state
+                .borrow()
+                .link
+                .iter()
+                .flat_map(Link::inputs)
+                .map(|fd| fd.try_clone_to_owned().and_then(PollFd::new))
+                .collect::<io::Result<Vec<_>>>()?;
             // Keep the retry deadline across kicks and smoltcp timers.
             // A transient sysfs error also needs a retry, even if the old
             // sockets are still usable.
-            let needs_retry = sockets.is_empty() || self.state.borrow().attach_error.is_some();
+            let needs_retry = inputs.is_empty() || self.state.borrow().attach_error.is_some();
             let mut retry = pin!(
                 async {
                     if needs_retry {
@@ -149,10 +153,10 @@ impl Stack {
                     }
                 };
                 let frames = async {
-                    if sockets.is_empty() {
+                    if inputs.is_empty() {
                         future::pending().await
                     } else {
-                        future::select_all(sockets.iter().map(|s| Box::pin(s.read_ready())))
+                        future::select_all(inputs.iter().map(|s| Box::pin(s.read_ready())))
                             .await
                             .0
                     }
@@ -179,7 +183,7 @@ impl Stack {
             };
             // The duplicates would keep the old sockets, and the queues they
             // are bound to, from being released.
-            drop(sockets);
+            drop(inputs);
             self.reconcile(seen);
         }
     }
@@ -190,14 +194,34 @@ impl Stack {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         let now = Instant::from_micros(state.epoch.elapsed().as_micros() as i64);
-        match state.link.as_mut().and_then(|link| link.device.as_mut()) {
-            Some(device) => state.iface.poll(now, device, &mut state.sockets),
-            None => state
+        let probe_delay = if let Some(link) = &mut state.link
+            && let Some(device) = &mut link.device
+        {
+            let delay = link.arp.as_mut().map(|arp| {
+                arp.poll(
+                    now,
+                    &mut state.iface,
+                    device,
+                    &mut state.sockets,
+                    state.gateway,
+                )
+            });
+            state.iface.poll(now, device, &mut state.sockets);
+            delay
+        } else {
+            state
                 .iface
-                .poll(now, &mut state.detached, &mut state.sockets),
+                .poll(now, &mut state.detached, &mut state.sockets);
+            None
         };
         tcp::reap(state);
-        state.iface.poll_delay(now, &state.sockets).map(Into::into)
+        state
+            .iface
+            .poll_delay(now, &state.sockets)
+            .into_iter()
+            .chain(probe_delay)
+            .min()
+            .map(Into::into)
     }
 
     /// Resolves when a socket queued work since the last call.
@@ -228,6 +252,8 @@ struct State {
     interface: String,
     /// The configured address, retained across interface replacements.
     address: Ipv4Addr,
+    /// Next hop to probe independently of the host's neighbor table.
+    gateway: Ipv4Addr,
     /// The XDP attachment outlives individual AF_XDP bindings.
     link: Option<Link>,
     /// Why the last attempt to attach failed, so that a repeated failure is
@@ -247,10 +273,6 @@ struct State {
 }
 
 impl State {
-    fn device(&self) -> Option<&crate::xsk::Device> {
-        self.link.as_ref()?.device.as_ref()
-    }
-
     fn ports(&self) -> &RangeInclusive<u16> {
         self.shared_ports.as_ref().unwrap_or(&DEFAULT_PORTS)
     }

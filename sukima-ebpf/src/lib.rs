@@ -14,6 +14,8 @@ const UDP: u8 = 17;
 #[derive(Debug, Eq, PartialEq)]
 pub enum Action {
     Pass,
+    /// Pass the original to the host and send a copy without link padding.
+    MirrorArp([u8; 42]),
     Drop,
     Redirect,
 }
@@ -50,9 +52,18 @@ impl Frame<'_> {
     fn classify(&self, address: [u8; 4], ports: [u16; 2]) -> Action {
         match self.load(12) {
             Some(ETH_P_IP) => {}
-            // Target protocol address of an Ethernet/IPv4 ARP message.
-            Some(ETH_P_ARP) if ports[0] == 0 && self.load(ETH_LEN + 24) == Some(address) => {
-                return Action::Redirect;
+            Some(ETH_P_ARP) if self.load(ETH_LEN + 24) == Some(address) => {
+                if ports[0] == 0 {
+                    return Action::Redirect;
+                }
+                // Only Ethernet/IPv4 requests and replies place the target
+                // protocol address at this offset with these field lengths.
+                if let Some(frame) = self.load::<42>(0)
+                    && matches!(&frame[14..22], [0, 1, 8, 0, 6, 4, 0, 1 | 2])
+                {
+                    return Action::MirrorArp(frame);
+                }
+                return Action::Pass;
             }
             _ => return Action::Pass,
         }

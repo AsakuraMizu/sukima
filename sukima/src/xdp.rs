@@ -6,7 +6,7 @@ use std::{net::Ipv4Addr, ops::RangeInclusive, os::fd::BorrowedFd};
 use anyhow::Context as _;
 use aya::{
     Ebpf, EbpfLoader,
-    maps::XskMap,
+    maps::{MapData, RingBuf, XskMap},
     programs::{Xdp, XdpMode},
 };
 
@@ -24,15 +24,27 @@ impl Program {
         shared_ports: Option<&RangeInclusive<u16>>,
     ) -> anyhow::Result<Self> {
         let octets = address.octets();
-        let ports = shared_ports.map_or([0, 0], |range| [*range.start(), *range.end()]);
-        let mut ebpf = EbpfLoader::new()
-            .override_global("ADDRESS", &octets, true)
-            .override_global("SHARED_PORTS", &ports, true)
-            .load(aya::include_bytes_aligned!(concat!(
-                env!("OUT_DIR"),
-                "/sukima"
-            )))
-            .context("load XDP program")?;
+        let mut loader = EbpfLoader::new();
+        loader.override_global("ADDRESS", &octets, true);
+        // Aya creates all maps in an object. Keep the Linux 5.8 ring buffer
+        // out of the dedicated object, even on kernels supporting it.
+        let mut ebpf = if let Some(range) = shared_ports {
+            let ports = [*range.start(), *range.end()];
+            loader
+                .override_global("SHARED_PORTS", &ports, true)
+                .load(aya::include_bytes_aligned!(concat!(
+                    env!("OUT_DIR"),
+                    "/sukima-shared"
+                )))
+                .context("load shared XDP program (requires BPF ring buffer support)")?
+        } else {
+            loader
+                .load(aya::include_bytes_aligned!(concat!(
+                    env!("OUT_DIR"),
+                    "/sukima"
+                )))
+                .context("load XDP program")?
+        };
         let program: &mut Xdp = ebpf
             .program_mut("sukima")
             .context("program sukima")?
@@ -42,6 +54,12 @@ impl Program {
             .attach(ifindex, XdpMode::Skb)
             .with_context(|| format!("attach XDP program to interface {ifindex}"))?;
         Ok(Self(ebpf))
+    }
+
+    /// Takes the shared program's single consumer of mirrored ARP frames.
+    pub fn take_arp(&mut self) -> anyhow::Result<RingBuf<MapData>> {
+        let map = self.0.take_map("ARP").context("map ARP")?;
+        RingBuf::try_from(map).context("open ARP ring buffer")
     }
 
     /// Directs frames arriving on `queue` to the AF_XDP socket `fd`.

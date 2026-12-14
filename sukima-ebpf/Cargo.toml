@@ -12,3 +12,7 @@ which = "8.0.6"
 [[bin]]
 name = "sukima"
 path = "src/main.rs"
+
+[[bin]]
+name = "sukima-shared"
+path = "src/shared.rs"

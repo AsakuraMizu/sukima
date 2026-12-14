@@ -6,7 +6,7 @@ use std::{
     io,
     net::Ipv4Addr,
     ops::RangeInclusive,
-    os::fd::{AsFd as _, OwnedFd},
+    os::fd::{AsFd as _, BorrowedFd, OwnedFd},
 };
 
 use anyhow::Context as _;
@@ -20,7 +20,7 @@ use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use smoltcp::wire::EthernetAddress;
 use tracing::{info, warn};
 
-use super::{Stack, State};
+use super::{Stack, State, arp::Arp};
 use crate::{
     config::Config,
     xdp,
@@ -34,6 +34,7 @@ pub(super) struct Link {
     /// Absent between closing the old queues and binding their replacements.
     pub(super) device: Option<Device>,
     program: xdp::Program,
+    pub(super) arp: Option<Arp>,
     pub(super) ifindex: u32,
 }
 
@@ -44,11 +45,27 @@ impl Link {
         address: Ipv4Addr,
         shared_ports: Option<&RangeInclusive<u16>>,
     ) -> anyhow::Result<Self> {
-        let program = xdp::Program::attach(ifindex, address, shared_ports)?;
+        let mut program = xdp::Program::attach(ifindex, address, shared_ports)?;
+        let arp = if shared_ports.is_some() {
+            Some(Arp::new(program.take_arp()?))
+        } else {
+            None
+        };
         Ok(Self {
             device: None,
             program,
+            arp,
             ifindex,
+        })
+    }
+
+    /// Watches both ingress paths only while the device can transmit replies.
+    pub(super) fn inputs(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.device.iter().flat_map(|device| {
+            device
+                .sockets()
+                .map(|(_, fd)| fd)
+                .chain(self.arp.iter().map(|arp| arp.frames.as_fd()))
         })
     }
 
@@ -64,6 +81,9 @@ impl Link {
         for (queue, fd) in device.sockets() {
             self.program.register(queue, fd)?;
         }
+        if let Some(arp) = &mut self.arp {
+            arp.reset();
+        }
         let mac = device.mac();
         let queues = device.sockets().len();
         info!("{address} on {interface} ({mac}, {queues} queues)");
@@ -75,10 +95,6 @@ impl Link {
 impl Stack {
     /// Attaches sukima to the configured interface and opens the stack on it.
     pub fn start(config: &Config) -> anyhow::Result<Self> {
-        // Shared ARP currently reaches only the host, not smoltcp.
-        if config.shared_ports.is_some() {
-            anyhow::bail!("shared-ports requires shared ARP support");
-        }
         let interface = &config.interface;
         let ifindex =
             read_ifindex(interface).with_context(|| format!("find interface {interface}"))?;
@@ -144,6 +160,10 @@ impl State {
             if self.iface.hardware_addr() != mac.into() {
                 info!("{interface} changed its address to {mac}");
                 self.iface.set_hardware_addr(mac.into());
+                if let Some(arp) = &mut link.arp {
+                    arp.reset();
+                    self.iface.update_ip_addrs(|_| {});
+                }
             }
             return Ok(());
         }

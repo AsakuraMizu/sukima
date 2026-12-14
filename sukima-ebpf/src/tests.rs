@@ -35,6 +35,29 @@ fn dedicated_address_owns_ipv4_and_arp_but_shared_arp_stays_with_host() {
 }
 
 #[test]
+fn mirrors_only_complete_arp_requests_and_replies_for_the_shared_address() {
+    let mut frame = [0; 60];
+    frame[12..14].copy_from_slice(&ETH_P_ARP);
+    frame[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+    frame[38..42].copy_from_slice(&LOCAL);
+    frame[42..].fill(0xff);
+    for op in [1, 2] {
+        frame[21] = op;
+        assert_eq!(
+            action(&frame, PORTS),
+            MirrorArp(frame[..42].try_into().unwrap())
+        );
+        assert_eq!(action(&frame[..41], PORTS), Pass);
+        assert_eq!(action(&frame, [0, 0]), Redirect);
+    }
+    frame[21] = 3;
+    assert_eq!(action(&frame, PORTS), Pass);
+    frame[21] = 1;
+    frame[38..42].copy_from_slice(&OTHER);
+    assert_eq!(action(&frame, PORTS), Pass);
+}
+
+#[test]
 fn matches_only_destination_ports_after_ip_options() {
     for protocol in [TCP, UDP] {
         let mut frame = packet(protocol);

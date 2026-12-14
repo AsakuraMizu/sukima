@@ -44,6 +44,19 @@ Log verbosity is controlled by `RUST_LOG` (default: `info`).
 
 Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
 
+### Sharing the host's IPv4 address
+
+By default `address` must be a separate address on the same subnet. To share the host's static IPv4 address, set both of these fields in the top level of the config:
+
+```toml
+address = "192.0.2.2/24"
+shared-ports = [50000, 50127]
+```
+
+Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`.
+
+Shared mode requires BPF ring buffers (Linux 5.8+). The host keeps ARP, ordinary ping and traffic outside the range. `sukima` independently learns and answers ARP for the shared IP with the same MAC, and probes the configured gateway every second. Both stacks may answer a request. Fragmented TCP, UDP and ICMP packets to the shared address are dropped, including the host's fragments.
+
 ## Testing
 
 Run `cargo test` for the userspace tests and `cargo test -p sukima-ebpf --lib` for the packet classifier. Neither requires a network attachment.
