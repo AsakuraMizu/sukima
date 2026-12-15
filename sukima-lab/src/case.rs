@@ -1,12 +1,15 @@
 //! Cases and scenarios. A case breaks something in the host's network after
 //! sukima is up, and says where sukima is expected to lose the origin; a
-//! scenario is how the client reaches sukima. The lab runs every case in each
-//! scenario it is given.
+//! scenario is how the client reaches sukima, or for an inbound scenario, how
+//! an outside client reaches the host's local service through sukima. The lab
+//! runs every case in each scenario it is given.
 
 use std::{
     collections::HashSet,
     fs,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
+    process::Output,
     thread,
     time::Duration,
 };
@@ -14,8 +17,10 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{Origin, SUKIMA_LISTEN, Topology};
+use crate::topology::{HOST_IP, LOCAL_SERVICE, Origin, SUKIMA_LISTEN, Topology};
 
+/// The origin when a scenario names none.
+const DEFAULT_UPSTREAM: &str = "http://example.com";
 /// Claude Messages endpoint of the origin's model API mock.
 const MESSAGES: &str = "/v1/messages";
 /// Size of the prompt sent and of the reply streamed back, about that of a long
@@ -47,7 +52,7 @@ impl Plan {
                 bail!("scenario {} is defined twice", scenario.name);
             }
             scenario
-                .origin()
+                .check()
                 .with_context(|| format!("scenario {}", scenario.name))?;
         }
         if !self.scenarios.iter().any(|s| s.is_default) {
@@ -55,9 +60,14 @@ impl Plan {
         }
         for case in &self.cases {
             let known = case.known.as_ref().and_then(|k| k.scenarios.as_deref());
-            if let Some(name) = known
-                .unwrap_or_default()
-                .iter()
+            let direct_reachable = match &case.direct_reachable {
+                DirectReachable::Everywhere(_) => None,
+                DirectReachable::In(scope) => Some(scope.scenarios.as_slice()),
+            };
+            if let Some(name) = [known, direct_reachable]
+                .into_iter()
+                .flatten()
+                .flatten()
                 .find(|name| !names.contains(name.as_str()))
             {
                 bail!("case {}: no scenario {name}", case.name);
@@ -94,10 +104,6 @@ struct File {
     cases: Vec<Case>,
 }
 
-fn default_upstream() -> String {
-    "http://example.com".to_owned()
-}
-
 /// How the client reaches sukima.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,25 +115,53 @@ pub struct Scenario {
     /// Whether the lab runs in this scenario when given none.
     #[serde(default, rename = "default")]
     is_default: bool,
-    /// The origin as sukima's `upstream`, whose scheme says what the origin
-    /// serves the mock over; the direct request goes to the same endpoint.
-    #[serde(default = "default_upstream")]
-    upstream: String,
-    /// curl arguments that send the request to the origin through sukima.
-    /// `{listen}` and `{socket}` stand for sukima's TCP and unix socket
-    /// endpoints.
+    /// The origin as sukima's `upstream`, [`DEFAULT_UPSTREAM`] if none, whose
+    /// scheme says what the origin serves the mock over; the direct request
+    /// goes to the same endpoint.
+    upstream: Option<String>,
+    /// Whether the origin is the client, reaching the host's local service:
+    /// through a port sukima forwards to it, and directly at its own port on
+    /// the host's address.
+    #[serde(default)]
+    inbound: bool,
+    /// curl arguments that send the request through sukima. `{listen}` and
+    /// `{socket}` stand for sukima's TCP and unix socket endpoints,
+    /// `{forward}` for its forwarded endpoint.
     probe: String,
+    /// Requests sent at once on each path; the path is reached only if every
+    /// one completes.
+    #[serde(default = "one")]
+    concurrency: NonZeroUsize,
+}
+
+fn one() -> NonZeroUsize {
+    NonZeroUsize::MIN
 }
 
 impl Scenario {
+    fn check(&self) -> anyhow::Result<()> {
+        self.origin()?;
+        if self.inbound && self.upstream.is_some() {
+            bail!("inbound and upstream both set what the direct request goes to");
+        }
+        if !self.inbound && self.probe.contains("{forward}") {
+            bail!("the probe names {{forward}}, but the scenario is not inbound");
+        }
+        Ok(())
+    }
+
+    fn upstream(&self) -> &str {
+        self.upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM)
+    }
+
     /// Returns what the origin serves the mock over: the scheme of `upstream`.
     fn origin(&self) -> anyhow::Result<Origin> {
-        match self.upstream.split_once("://") {
+        match self.upstream().split_once("://") {
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => Ok(Origin::Http),
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => Ok(Origin::Https),
             _ => bail!(
                 "upstream must be an http:// or https:// URL, got {}",
-                self.upstream
+                self.upstream()
             ),
         }
     }
@@ -141,14 +175,36 @@ pub struct Case {
     pub apply: Option<String>,
     /// Shell script run in the gateway right after `apply`.
     gw: Option<String>,
-    /// Whether the direct request still completes after `apply`. Most cases
-    /// are meant to break the host; one that does not is not the case it
-    /// means to be.
+    /// Where the direct request still completes after `apply` and `gw`. Most
+    /// cases are meant to break the host; one that does not is not the case
+    /// it means to be.
     #[serde(default)]
-    pub direct_reachable: bool,
+    direct_reachable: DirectReachable,
     /// Why sukima is expected to lose the origin: a dependency it still shares
     /// with the host.
     pub known: Option<Known>,
+}
+
+/// Where a case leaves the direct request reachable.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DirectReachable {
+    /// In every scenario, or in none.
+    Everywhere(bool),
+    /// Only in some scenarios.
+    In(Scope),
+}
+
+impl Default for DirectReachable {
+    fn default() -> Self {
+        Self::Everywhere(false)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    scenarios: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -170,13 +226,17 @@ impl Case {
         }
     }
 
-    /// Returns whether the direct request should complete.
-    pub fn expects_direct(&self) -> bool {
-        (self.apply.is_none() && self.gw.is_none()) || self.direct_reachable
+    /// Returns whether the direct request should complete in `scenario`.
+    pub fn expects_direct(&self, scenario: &Scenario) -> bool {
+        (self.apply.is_none() && self.gw.is_none())
+            || match &self.direct_reachable {
+                DirectReachable::Everywhere(reachable) => *reachable,
+                DirectReachable::In(scope) => scope.scenarios.contains(&scenario.name),
+            }
     }
 
     /// Builds a fresh topology under `prefix`, starts sukima, applies the case
-    /// and sends a model API request directly and as `scenario` says.
+    /// and sends model API requests directly and as `scenario` says.
     pub fn run(
         &self,
         scenario: &Scenario,
@@ -189,45 +249,76 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology =
-            Topology::build(prefix, dir, &fixtures, scenario.origin()?, scenario.shared)?;
+        let mut topology = Topology::build(
+            prefix,
+            dir.clone(),
+            &fixtures,
+            scenario.origin()?,
+            scenario.shared,
+            scenario.inbound,
+        )?;
         let sukima_probe = scenario
             .probe
             .replace("{listen}", SUKIMA_LISTEN)
-            .replace("{socket}", &topology.socket().display().to_string());
-        topology.start_sukima(&env.sukima, &scenario.upstream)?;
+            .replace("{socket}", &topology.socket().display().to_string())
+            .replace("{forward}", &topology.forward().to_string());
+        topology.start_sukima(&env.sukima, scenario.upstream())?;
         if let Some(script) = &self.apply {
             topology.host.run(script).context("apply")?;
         }
         if let Some(script) = &self.gw {
             topology.run_gw(script).context("gw")?;
         }
+        let (client, direct_target) = if scenario.inbound {
+            (
+                &topology.origin,
+                format!("http://{HOST_IP}:{}{MESSAGES}", LOCAL_SERVICE.port()),
+            )
+        } else {
+            (
+                &topology.host,
+                format!("{}{MESSAGES}", scenario.upstream().trim_end_matches('/')),
+            )
+        };
         let cacert = topology
             .ca()
             .map(|ca| format!(" --cacert {}", ca.display()))
             .unwrap_or_default();
-        let probe = |target: &str| -> anyhow::Result<Probe> {
-            let script = format!(
+        let concurrency = scenario.concurrency.get();
+        let probe = |name: &str, target: &str| -> anyhow::Result<Probe> {
+            // One curl process opens every connection at once, so they arrive
+            // together rather than spread over the startup of many processes.
+            let outputs: Vec<PathBuf> = (0..concurrency)
+                .map(|i| dir.join(format!("{name}-{i}.sse")))
+                .collect();
+            let transfers: String = outputs
+                .iter()
+                .map(|output| format!(" -o {} {target}", output.display()))
+                .collect();
+            let output = client.sh(&format!(
                 "curl -sSf -m {}{cacert} -H 'content-type: application/json' -H \
-                 'anthropic-version: 2023-06-01' --data-binary @{} {target}",
+                 'anthropic-version: 2023-06-01' --data-binary @{} --parallel \
+                 --parallel-immediate --parallel-max {concurrency} -w '%{{urlnum}} %{{exitcode}} \
+                 %{{errormsg}}\\n'{transfers}",
                 env.timeout.as_secs_f64(),
                 request.display()
-            );
-            let output = topology.host.sh(&script)?;
-            Ok(if !output.status.success() {
-                Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-            } else if !String::from_utf8_lossy(&output.stdout).contains("event: message_stop") {
-                // Any complete HTTP response satisfies curl; the stream itself
-                // is complete only once its last event has arrived.
-                Err("the stream ended before message_stop".to_owned())
-            } else {
-                Ok(())
+            ))?;
+            let failures = failures(&output, &outputs);
+            for output in &outputs {
+                let _ = fs::remove_file(output);
+            }
+            Ok(match failures.as_slice() {
+                [] => Ok(()),
+                [reason] if concurrency == 1 => Err(reason.clone()),
+                [reason, ..] => Err(format!(
+                    "{} of {concurrency} requests failed, the first: {reason}",
+                    failures.len()
+                )),
             })
         };
-        let direct_target = format!("{}{MESSAGES}", scenario.upstream.trim_end_matches('/'));
         thread::scope(|s| {
-            let direct = s.spawn(|| probe(&direct_target));
-            let sukima = probe(&sukima_probe)?;
+            let direct = s.spawn(|| probe("direct", &direct_target));
+            let sukima = probe("sukima", &sukima_probe)?;
             Ok(Paths {
                 direct: direct.join().expect("probe thread")?,
                 sukima,
@@ -236,10 +327,50 @@ impl Case {
     }
 }
 
-/// One value per path a request can take from the host.
+/// Returns why each failed request of a parallel curl failed, in request
+/// order, judged from its write-out lines (`urlnum exitcode errormsg`) and
+/// from `outputs`, the files it wrote the responses to. A request without a
+/// write-out line failed before curl could report it; its reason is curl's
+/// stderr, prefixed when there are other requests.
+fn failures(output: &Output, outputs: &[PathBuf]) -> Vec<String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    let mut results: Vec<Option<(&str, &str)>> = vec![None; outputs.len()];
+    for line in stdout.lines() {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(urlnum), Some(code)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if let Some(result) = urlnum.parse().ok().and_then(|i: usize| results.get_mut(i)) {
+            *result = Some((code, fields.next().unwrap_or_default()));
+        }
+    }
+    results
+        .into_iter()
+        .zip(outputs)
+        .filter_map(|(result, path)| match result {
+            None if outputs.len() == 1 => Some(stderr.to_owned()),
+            None => Some(format!("curl reported nothing: {stderr}")),
+            Some((code, message)) if code != "0" => Some(format!("curl: ({code}) {message}")),
+            // Any complete HTTP response satisfies curl; the stream itself is
+            // complete only once its last event has arrived.
+            Some(_)
+                if !fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .contains("event: message_stop") =>
+            {
+                Some("the stream ended before message_stop".to_owned())
+            }
+            Some(_) => None,
+        })
+        .collect()
+}
+
+/// One value per path a request can take.
 #[derive(Clone, Serialize)]
 pub struct Paths<T> {
-    /// The host's own network stack, as any program on the host would use it.
+    /// The host's own network stack, as any other program on the host uses it.
     pub direct: T,
     /// Through sukima.
     pub sukima: T,
@@ -265,7 +396,7 @@ impl Env {
     }
 }
 
-/// Returns the mock's fixtures: the same reply to every request.
+/// Returns the mocks' fixtures: the same reply to every request.
 fn fixtures_json() -> String {
     serde_json::json!({
         "fixtures": [{

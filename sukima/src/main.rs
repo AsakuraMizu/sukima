@@ -1,11 +1,14 @@
 //! sukima: a software out-of-band channel on a single Linux host. Requests from
-//! the harness reach the upstream through sukima's own stack on AF_XDP,
+//! the harness reach the upstream through sukima's own stack on AF_XDP, and
+//! forwarded ports let peers reach local services such as sshd through it, both
 //! untouched by the host's network configuration.
 
 mod config;
 mod dns;
+mod forward;
 mod ingress;
 mod network;
+mod relay;
 mod stack;
 mod xdp;
 mod xsk;
@@ -34,8 +37,11 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
 
     let network = Rc::new(Network::new(&config)?);
+    // Before the stack is first driven, so that no SYN finds a port closed.
+    let forwarder = forward::Forwarder::bind(config.forward, &network)?;
     select! {
         r = pin!(network.drive().fuse()) => r.context("network stack"),
         r = pin!(ingress::serve(config.listen, config.socket, upstream, network.clone()).fuse()) => r,
+        never = pin!(forwarder.serve().fuse()) => match never {},
     }
 }

@@ -25,7 +25,7 @@ impl Stack {
     pub fn bind_udp(&self) -> io::Result<UdpSocket> {
         let mut state = self.state.borrow_mut();
         let port = state
-            .free_port(random_port(state.ports()), |socket| match socket {
+            .free_port(random_port(state.ports()), [], |socket| match socket {
                 AnySocket::Udp(s) => Some(s.endpoint().port),
                 _ => None,
             })

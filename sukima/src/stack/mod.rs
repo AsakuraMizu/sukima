@@ -1,9 +1,11 @@
 //! sukima's own TCP/IP stack: smoltcp on the AF_XDP device. [`Stack::drive`]
-//! runs it; the attachment to the interface, TCP connections and UDP sockets
-//! live in the submodules.
+//! runs it; the attachment to the interface, TCP connections and listeners,
+//! and UDP sockets live in the submodules.
 
 mod arp;
 mod link;
+#[cfg(test)]
+pub mod loopback;
 mod tcp;
 mod udp;
 
@@ -24,14 +26,21 @@ use std::{
 use compio::{runtime::fd::PollFd, time};
 use futures_util::{FutureExt as _, future, select};
 use smoltcp::{
-    iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
+    iface::{
+        Config as IfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
+        SocketSet,
+    },
+    phy,
     socket::Socket,
     time::Instant,
     wire::{EthernetAddress, IpCidr},
 };
 
 use self::link::{Events, Link, Seen};
-pub use self::{tcp::TcpStream, udp::UdpSocket};
+pub use self::{
+    tcp::{TcpListener, TcpStream},
+    udp::UdpSocket,
+};
 use crate::{config::Config, xsk::Detached};
 
 /// How often the stack retries missing attachments or socket bindings.
@@ -80,6 +89,7 @@ impl Stack {
             attach_error: None,
             detached,
             sockets: SocketSet::new(vec![]),
+            listeners: vec![],
             closing: vec![],
             next_tcp_port: 0,
             shared_ports: config.shared_ports.clone(),
@@ -98,13 +108,14 @@ impl Stack {
     pub fn detached(ports: RangeInclusive<u16>) -> Self {
         let config = Config {
             interface: "sukima-test".into(),
-            address: smoltcp::wire::Ipv4Cidr::new(Ipv4Addr::new(192, 0, 2, 10), 24),
+            address: smoltcp::wire::Ipv4Cidr::new(loopback::ADDRESS, 24),
             shared_ports: Some(ports),
             gateway: Ipv4Addr::new(192, 0, 2, 1),
             dns: vec![],
             listen: None,
             socket: None,
             upstream: None,
+            forward: vec![],
             hosts: Default::default(),
             experiment: Default::default(),
         };
@@ -190,30 +201,26 @@ impl Stack {
     fn poll(&self) -> Option<Duration> {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        let now = Instant::from_micros(state.epoch.elapsed().as_micros() as i64);
-        let probe_delay = if let Some(link) = &mut state.link
+        let now = state.now();
+        let mut parts = Parts {
+            iface: &mut state.iface,
+            sockets: &mut state.sockets,
+            listeners: &mut state.listeners,
+            closing: &mut state.closing,
+        };
+        if let Some(link) = &mut state.link
             && let Some(device) = &mut link.device
         {
             if let Some(arp) = &mut link.arp {
-                arp.receive(now, &mut state.iface, device, &mut state.sockets);
+                arp.receive(now, parts.iface, device, parts.sockets);
             }
-            state.iface.poll(now, device, &mut state.sockets);
-            let active = has_work(&state.sockets);
-            link.probe.refresh(now, &state.iface, device, active)
+            let delay = parts.poll_on(now, device);
+            let active = has_work(parts.sockets);
+            let probe_delay = link.probe.refresh(now, parts.iface, device, active);
+            delay.into_iter().chain(probe_delay).min().map(Into::into)
         } else {
-            state
-                .iface
-                .poll(now, &mut state.detached, &mut state.sockets);
-            None
-        };
-        tcp::reap(state);
-        state
-            .iface
-            .poll_delay(now, &state.sockets)
-            .into_iter()
-            .chain(probe_delay)
-            .min()
-            .map(Into::into)
+            parts.poll_on(now, &mut state.detached).map(Into::into)
+        }
     }
 
     /// Resolves when a socket queued work since the last call.
@@ -238,6 +245,48 @@ impl Stack {
     }
 }
 
+/// What a poll works on besides the device, borrowed apart from the device the
+/// stack holds.
+struct Parts<'a> {
+    iface: &'a mut Interface,
+    sockets: &'a mut SocketSet<'static>,
+    listeners: &'a mut [tcp::Listener],
+    closing: &'a mut Vec<SocketHandle>,
+}
+
+impl Parts<'_> {
+    /// Processes frames on `device`, removes closed sockets, and returns how
+    /// long smoltcp may sleep, if there is a deadline at all.
+    fn poll_on(
+        &mut self,
+        now: Instant,
+        device: &mut impl phy::Device,
+    ) -> Option<smoltcp::time::Duration> {
+        process(now, self.iface, device, self.sockets, self.listeners);
+        tcp::reap(self.sockets, self.closing);
+        self.iface.poll_delay(now, self.sockets)
+    }
+}
+
+/// Does what [`Interface::poll`] does, but maintains the listeners after
+/// every received packet: smoltcp has no backlog, so in a burst of SYNs, those
+/// past the listening sockets would be reset before the pool could be topped
+/// up. It also does after sending, which is when handshakes time out.
+fn process(
+    now: Instant,
+    iface: &mut Interface,
+    device: &mut impl phy::Device,
+    sockets: &mut SocketSet<'static>,
+    listeners: &mut [tcp::Listener],
+) {
+    iface.poll_maintenance(now);
+    while iface.poll_ingress_single(now, device, sockets) != PollIngressSingleResult::None {
+        tcp::maintain(listeners, sockets);
+    }
+    while iface.poll_egress(now, device, sockets) == PollResult::SocketStateChanged {}
+    tcp::maintain(listeners, sockets);
+}
+
 struct State {
     iface: Interface,
     /// Interface sukima attaches to, by name, so that a replacement is found.
@@ -255,7 +304,10 @@ struct State {
     /// Device the stack runs on while there is no link.
     detached: Detached,
     sockets: SocketSet<'static>,
-    /// Sockets closed by their stream, removed once the connection is gone.
+    /// One per [`TcpListener`], each on its own port.
+    listeners: Vec<tcp::Listener>,
+    /// Sockets closed by their stream or reset by their listener's drop,
+    /// removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_tcp_port: u16,
     /// The same reservation governs local sockets and every XDP attachment.
@@ -266,17 +318,30 @@ struct State {
 }
 
 impl State {
+    /// Returns smoltcp's time.
+    fn now(&self) -> Instant {
+        Instant::from_micros(self.epoch.elapsed().as_micros() as i64)
+    }
+
     fn ports(&self) -> &RangeInclusive<u16> {
         self.shared_ports.as_ref().unwrap_or(&DEFAULT_PORTS)
     }
 
-    /// Searches the range once, wrapping at its end. Each protocol reports
-    /// only its own sockets' ports, so TCP and UDP can use the same number.
-    fn free_port(&self, first: u16, port_of: impl Fn(&Socket<'_>) -> Option<u16>) -> Option<u16> {
+    /// Searches the range once, wrapping at its end, for a port that is
+    /// neither `taken` nor reported by `port_of` for a socket. Each protocol
+    /// reports only its own sockets' ports, so TCP and UDP can use the same
+    /// number.
+    fn free_port(
+        &self,
+        first: u16,
+        taken: impl IntoIterator<Item = u16>,
+        port_of: impl Fn(&Socket<'_>) -> Option<u16>,
+    ) -> Option<u16> {
         let used: HashSet<_> = self
             .sockets
             .iter()
             .filter_map(|(_, socket)| port_of(socket))
+            .chain(taken)
             .collect();
         (first..=*self.ports().end())
             .chain(*self.ports().start()..first)

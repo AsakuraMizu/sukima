@@ -2,19 +2,26 @@
 # something in the host's network after sukima is up, then sends a streaming model API request to
 # the origin both directly and through sukima, the way the scenario says. A run passes when the
 # request through sukima completes. The direct request checks the case itself: it must fail, unless
-# the case sets direct_reachable = true; otherwise the run is invalid. The host's interface is eth0,
-# its address 192.0.2.2/24 and its gateway 192.0.2.1. The origin, example.com, serves a model API
-# mock over http on port 80. In scenarios with an https:// upstream, it serves the mock only over
-# https on port 443, with a certificate from a CA the lab makes for the run, and the mock itself
-# listens only on the origin's loopback, so such a run cannot pass over plaintext; sukima trusts
-# the CA through [experiment] upstream-ca, and curl through --cacert.
+# the case sets direct_reachable, true or in the scenarios listed; otherwise the run is invalid.
+# The host's interface is eth0, its address 192.0.2.2/24 and its gateway 192.0.2.1. The origin,
+# example.com, serves a model API mock over http on port 80. In scenarios with an https://
+# upstream, it serves the mock only over https on port 443, with a certificate from a CA the lab
+# makes for the run, and the mock itself listens only on the origin's loopback, so such a run
+# cannot pass over plaintext; sukima trusts the CA through [experiment] upstream-ca, and curl
+# through --cacert. In inbound scenarios, the origin is the client instead: it sends both requests
+# to the host, whose local service, a second mock on 127.0.0.1:8080, sukima forwards a port of its
+# own address to.
 # A shared scenario reserves ports in the host namespace and runs sukima on 192.0.2.2.
 
 # Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
 # proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.
-# probe holds the curl arguments that send the request to the origin through sukima; {listen} and
-# {socket} stand for sukima's TCP and unix socket endpoints. The lab runs in the default ones when
-# given none.
+# inbound = true, instead of upstream, makes a scenario inbound; its direct request goes to the
+# local service's port on the host's address, 192.0.2.2:8080. probe holds the curl arguments that
+# send the request through sukima; {listen} and {socket} stand for sukima's TCP and unix socket
+# endpoints, {forward} for its forwarded endpoint: 192.0.2.10:2222, or with shared = true
+# 192.0.2.2:50127, the top of the shared ports, which alone reach sukima on the shared address.
+# concurrency is how many requests each path sends at once, 1 if not given; the path is reached
+# only if all complete. The lab runs in the default ones when given none.
 
 [[scenarios]]
 name = "reverse-tcp"
@@ -53,6 +60,24 @@ name = "shared-unix"
 default = true
 shared = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
+
+# Each path opens more connections at once than sukima keeps listening sockets ready for; none may
+# be refused for want of one.
+[[scenarios]]
+name = "forward-tcp"
+default = true
+inbound = true
+probe = "http://{forward}/v1/messages"
+concurrency = 16
+
+# The same on the host's address: sukima's path goes through a shared port, the direct one through
+# the local service's port, which the host keeps.
+[[scenarios]]
+name = "forward-shared"
+shared = true
+inbound = true
+probe = "http://{forward}/v1/messages"
+concurrency = 16
 
 # Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
 # host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,
@@ -127,9 +152,11 @@ echo "$peers" | while read -r addr mac; do
 done
 '''
 
+# Requests to the host need no name resolved.
 [[cases]]
 name = "resolver-unreachable"
 apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"
+direct_reachable = { scenarios = ["forward-tcp", "forward-shared"] }
 
 [[cases]]
 name = "nft-output-drop"
@@ -201,11 +228,13 @@ kill -CONT $pid
 [[cases]]
 name = "nft-output-drop-loopback"
 apply = "nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }'"
-known = { reason = "the TCP hop to sukima's endpoint passes the host's firewall", scenarios = [
+known = { reason = "a TCP hop over the host's loopback passes the host's firewall", scenarios = [
     "reverse-tcp",
     "reverse-https-tcp",
     "connect-tcp",
     "socks5-tcp",
+    "forward-tcp",
+    "forward-shared",
 ] }
 
 [[cases]]

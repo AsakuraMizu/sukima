@@ -173,7 +173,7 @@ fn print_details(case: &Case, scenario: &Scenario, report: &Report, dir: &Path) 
                     Ok(()) => "completed".to_owned(),
                     Err(reason) => format!("failed ({reason})"),
                 },
-                if case.expects_direct() {
+                if case.expects_direct(scenario) {
                     "complete"
                 } else {
                     "fail"
@@ -336,7 +336,7 @@ impl Verdict {
         let Some(probes) = probes else {
             return Self::Error;
         };
-        if probes.direct.is_ok() != case.expects_direct() {
+        if probes.direct.is_ok() != case.expects_direct(scenario) {
             return Self::Invalid;
         }
         match (probes.sukima.is_ok(), case.known_in(scenario).is_some()) {

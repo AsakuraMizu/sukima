@@ -1,10 +1,11 @@
 //! The TOML configuration file.
 
 use std::{
-    collections::HashMap,
-    fs, io,
+    collections::{HashMap, HashSet},
+    fmt, fs, io,
     net::{Ipv4Addr, SocketAddr},
     ops::RangeInclusive,
+    os::unix,
     path::{Path, PathBuf},
 };
 
@@ -38,6 +39,8 @@ pub struct Config {
     pub socket: Option<PathBuf>,
     /// Where reverse-proxied requests go.
     pub upstream: Option<Upstream>,
+    /// Ports on sukima's own address whose connections go to local services.
+    pub forward: Vec<Forward>,
     /// Static name resolution, consulted before the resolver.
     pub hosts: HashMap<String, Ipv4Addr>,
     pub experiment: Experiment,
@@ -72,12 +75,15 @@ impl Config {
                 file.gateway
             );
         }
-        if file.listen.is_none() && file.socket.is_none() {
-            bail!("listen, socket or both must be given");
+        let has_ingress = file.listen.is_some() || file.socket.is_some();
+        if !has_ingress && file.forward.is_empty() {
+            bail!("at least one of listen, socket and forward must be given");
         }
+        let forward = forwards(file.forward, shared_ports.as_ref())?;
         let dns = match file.dns {
             Some(dns) => dns,
-            None if file.experiment.resolver == Resolver::System => vec![],
+            // Only the harness's connections resolve names.
+            None if !has_ingress || file.experiment.resolver == Resolver::System => vec![],
             None => host_dns(resolv_confs)?,
         };
         Ok(Self {
@@ -94,6 +100,7 @@ impl Config {
                 .map(Upstream::parse)
                 .transpose()
                 .context("upstream")?,
+            forward,
             hosts: file.hosts,
             experiment: file.experiment,
         })
@@ -114,9 +121,19 @@ struct File {
     socket: Option<PathBuf>,
     upstream: Option<String>,
     #[serde(default)]
+    forward: Vec<ForwardFile>,
+    #[serde(default)]
     hosts: HashMap<String, Ipv4Addr>,
     #[serde(default)]
     experiment: Experiment,
+}
+
+/// A `[[forward]]` table as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForwardFile {
+    port: u16,
+    to: String,
 }
 
 /// Settings for evaluating sukima, not for running it: switches that replace
@@ -154,6 +171,91 @@ pub enum Resolver {
     Sukima,
     /// The host's resolver, for comparison.
     System,
+}
+
+/// A port on sukima's own address whose TCP connections are relayed to a
+/// local service.
+#[derive(Debug)]
+pub struct Forward {
+    pub port: u16,
+    pub to: Target,
+}
+
+/// The local service a forwarded port leads to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A TCP address on loopback.
+    Tcp(SocketAddr),
+    /// A unix socket, by absolute path.
+    Unix(PathBuf),
+}
+
+impl Target {
+    fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.parse::<SocketAddr>() {
+            Ok(addr) if addr.ip().is_loopback() => {
+                if addr.port() == 0 {
+                    bail!("target port must not be 0, got {s}");
+                }
+                Ok(Self::Tcp(addr))
+            }
+            Err(_) if Path::new(s).is_absolute() => {
+                // Checks what fits a socket address, without the socket having
+                // to exist yet.
+                unix::net::SocketAddr::from_pathname(s)
+                    .with_context(|| format!("invalid unix socket path {s:?}"))?;
+                Ok(Self::Unix(s.into()))
+            }
+            _ => bail!("expected a loopback ip:port or an absolute unix socket path, got {s}"),
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => addr.fmt(f),
+            Self::Unix(path) => path.display().fmt(f),
+        }
+    }
+}
+
+/// Validates the `[[forward]]` tables. On an address shared with the host,
+/// sukima receives only `shared_ports`, so the forwarded ports must be among
+/// them.
+fn forwards(
+    tables: Vec<ForwardFile>,
+    shared_ports: Option<&RangeInclusive<u16>>,
+) -> anyhow::Result<Vec<Forward>> {
+    let mut ports = HashSet::new();
+    tables
+        .into_iter()
+        .map(|table| {
+            if table.port == 0 {
+                bail!("forward: port must not be 0");
+            }
+            if !ports.insert(table.port) {
+                bail!("forward: port {} is given twice", table.port);
+            }
+            if let Some(shared) = shared_ports
+                && !shared.contains(&table.port)
+            {
+                bail!(
+                    "forward port {}: must be inside shared-ports [{}, {}] when sharing the \
+                     host's address",
+                    table.port,
+                    shared.start(),
+                    shared.end()
+                );
+            }
+            let to =
+                Target::parse(&table.to).with_context(|| format!("forward port {}", table.port))?;
+            Ok(Forward {
+                port: table.port,
+                to,
+            })
+        })
+        .collect()
 }
 
 /// Where reverse-proxied requests go.
@@ -379,6 +481,130 @@ options edns0 trust-ad
 
         let config = Config::validate(file("[experiment]\nresolver = \"system\""), &[&missing]);
         assert!(config.unwrap().dns.is_empty());
+    }
+
+    #[test]
+    fn forwards_lead_to_loopback_addresses_or_unix_sockets() {
+        let dir = TempDir::new("forwards");
+        let config = Config::validate(
+            file(
+                "dns = []\n[[forward]]\nport = 22\nto = \"127.0.0.1:22\"\n[[forward]]\nport = \
+                 2222\nto = \"[::1]:2222\"\n[[forward]]\nport = 23\nto = \"/run/sshd.sock\"",
+            ),
+            &[&dir.missing("missing")],
+        )
+        .unwrap();
+        let forwards: Vec<_> = config.forward.iter().map(|f| (f.port, &f.to)).collect();
+        assert_eq!(
+            forwards,
+            [
+                (22, &Target::Tcp("127.0.0.1:22".parse().unwrap())),
+                (2222, &Target::Tcp("[::1]:2222".parse().unwrap())),
+                (23, &Target::Unix("/run/sshd.sock".into())),
+            ]
+        );
+        assert_eq!(config.forward[1].to.to_string(), "[::1]:2222");
+        assert_eq!(config.forward[2].to.to_string(), "/run/sshd.sock");
+    }
+
+    #[test]
+    fn forward_rejects_other_targets_port_zero_and_repeated_ports() {
+        let dir = TempDir::new("bad-forwards");
+        let missing = dir.missing("missing");
+        let validate = |tables: &str| {
+            let error = Config::validate(file(&format!("dns = []\n{tables}")), &[&missing])
+                .expect_err(tables);
+            format!("{error:#}")
+        };
+
+        for to in [
+            "192.0.2.1:22",
+            "0.0.0.0:22",
+            "localhost:22",
+            "127.0.0.1",
+            "run/sshd.sock",
+            "",
+        ] {
+            let message = validate(&format!("[[forward]]\nport = 22\nto = \"{to}\""));
+            assert!(
+                message.starts_with(
+                    "forward port 22: expected a loopback ip:port or an absolute unix socket path"
+                ),
+                "{to}: {message}"
+            );
+        }
+        for to in ["127.0.0.1:0", "[::1]:0"] {
+            let message = validate(&format!("[[forward]]\nport = 22\nto = \"{to}\""));
+            assert!(
+                message.starts_with("forward port 22: target port must not be 0"),
+                "{to}: {message}"
+            );
+        }
+        let long = format!("/{}", "a".repeat(108));
+        for to in ["/run/ssh\\u0000d.sock", &long] {
+            let message = validate(&format!("[[forward]]\nport = 22\nto = \"{to}\""));
+            assert!(
+                message.starts_with("forward port 22: invalid unix socket path"),
+                "{to}: {message}"
+            );
+        }
+        let message = validate("[[forward]]\nport = 0\nto = \"127.0.0.1:22\"");
+        assert!(message.contains("port must not be 0"), "{message}");
+        let message = validate(
+            "[[forward]]\nport = 22\nto = \"127.0.0.1:22\"\n[[forward]]\nport = 22\nto = \
+             \"/run/sshd.sock\"",
+        );
+        assert!(message.contains("port 22 is given twice"), "{message}");
+    }
+
+    #[test]
+    fn forward_ports_must_be_shared_ports_on_a_shared_address() {
+        let forward = |port: u16| format!("[[forward]]\nport = {port}\nto = \"127.0.0.1:22\"");
+        let shared = |port| {
+            let text = format!("shared-ports = [50000, 50127]\ndns = []\n{}", forward(port));
+            Config::validate(file(&text), &[])
+        };
+        for port in [50000, 50127] {
+            assert_eq!(shared(port).unwrap().forward[0].port, port);
+        }
+        for port in [22, 49999, 50128] {
+            let error = format!("{:#}", shared(port).unwrap_err());
+            assert_eq!(
+                error,
+                format!(
+                    "forward port {port}: must be inside shared-ports [50000, 50127] when sharing \
+                     the host's address"
+                )
+            );
+        }
+
+        // A dedicated address takes any port, the outbound range included.
+        for port in [1, 22, 49152, 65535] {
+            let config = Config::validate(file(&format!("dns = []\n{}", forward(port))), &[]);
+            assert_eq!(config.unwrap().forward[0].port, port);
+        }
+    }
+
+    #[test]
+    fn forwards_alone_need_no_ingress_endpoint_nor_dns() {
+        let dir = TempDir::new("forwards-alone");
+        let missing = dir.missing("missing");
+        let base = "interface = \"eth0\"\naddress = \"192.0.2.10/24\"\ngateway = \"192.0.2.1\"\n";
+
+        let file: File = toml::from_str(&format!(
+            "{base}[[forward]]\nport = 22\nto = \"127.0.0.1:22\""
+        ))
+        .unwrap();
+        let config = Config::validate(file, &[&missing]).unwrap();
+        assert!(config.listen.is_none() && config.socket.is_none());
+        assert!(config.dns.is_empty());
+        assert_eq!(config.forward.len(), 1);
+
+        let error = Config::validate(toml::from_str(base).unwrap(), &[&missing]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "at least one of listen, socket and forward must be given"
+        );
     }
 
     #[test]
