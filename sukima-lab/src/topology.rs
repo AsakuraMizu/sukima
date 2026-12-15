@@ -76,7 +76,7 @@ pub struct Topology {
     /// alive.
     children: Vec<Child>,
     pub host: Node,
-    gw: Node,
+    pub gw: Node,
     origin: Node,
 }
 
@@ -294,12 +294,6 @@ upstream = "{upstream}"
         });
         self.children.push(child);
         ready
-    }
-
-    /// Runs a perturbation on the host. `{gw}` names this run's gateway
-    /// namespace so a case can also invalidate state on the other side.
-    pub fn apply(&self, script: &str) -> anyhow::Result<()> {
-        self.host.run(&script.replace("{gw}", &self.gw.ns))
     }
 }
 

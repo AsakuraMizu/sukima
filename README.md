@@ -34,7 +34,7 @@ cargo build
 
 ## Running
 
-Copy and edit [`config.example.toml`](config.example.toml), then start `sukima` with `CAP_BPF` and `CAP_NET_ADMIN` (or as root):
+Both address modes require Linux 5.8 or later with BPF ring buffer support. Copy and edit [`config.example.toml`](config.example.toml), then start `sukima` with `CAP_BPF` and `CAP_NET_ADMIN` (or as root):
 
 ```sh
 sudo ./target/debug/sukima config.toml
@@ -46,7 +46,7 @@ Current scope: static IPv4 address on a single interface; reverse-proxy upstream
 
 ### Sharing the host's IPv4 address
 
-By default `address` must be a separate address on the same subnet. To share the host's static IPv4 address, set both of these fields in the top level of the config:
+By default `address` must be a separate address on the same subnet. To share the host's static IPv4 address, set both of these fields in the top level of the config. The gateway must be inside the configured prefix; a `/32` with an off-prefix on-link gateway is unsupported.
 
 ```toml
 address = "192.0.2.2/24"
@@ -55,7 +55,9 @@ shared-ports = [50000, 50127]
 
 Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`.
 
-Shared mode requires BPF ring buffers (Linux 5.8+). The host keeps ARP, ordinary ping and traffic outside the range. `sukima` independently learns and answers ARP for the shared IP with the same MAC, and probes the configured gateway every second. Both stacks may answer a request. Fragmented TCP, UDP and ICMP packets to the shared address are dropped, including the host's fragments.
+The host keeps ARP, ping and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. Gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
+
+`sukima` does not reassemble IPv4 fragments. In shared mode XDP drops the first fragment of reserved traffic or an incomplete header that prevents classification. Other first fragments and all later fragments pass to the host. Later fragments can occupy the kernel's reassembly cache until they expire.
 
 ## Testing
 
@@ -73,13 +75,13 @@ cargo build
 
 Useful flags:
 
-- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`).
+- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`).
 - `--scenario shared-unix`: run the regular cases with the host and `sukima` sharing an IP.
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3`).
 
-Run `./sukima-lab/run.sh sukima-lab/shared.toml` for host ARP resolution, a cold gateway after address deletion, and a silent gateway MAC change. Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
+Both the default and full matrices cover host ARP resolution, a cold gateway after address deletion, and a silent gateway MAC change. Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
 
 ## Workspace layout
 
