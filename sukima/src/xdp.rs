@@ -24,27 +24,15 @@ impl Program {
         shared_ports: Option<&RangeInclusive<u16>>,
     ) -> anyhow::Result<Self> {
         let octets = address.octets();
-        let mut loader = EbpfLoader::new();
-        loader.override_global("ADDRESS", &octets, true);
-        // Aya creates all maps in an object. Keep the Linux 5.8 ring buffer
-        // out of the dedicated object, even on kernels supporting it.
-        let mut ebpf = if let Some(range) = shared_ports {
-            let ports = [*range.start(), *range.end()];
-            loader
-                .override_global("SHARED_PORTS", &ports, true)
-                .load(aya::include_bytes_aligned!(concat!(
-                    env!("OUT_DIR"),
-                    "/sukima-shared"
-                )))
-                .context("load shared XDP program (requires BPF ring buffer support)")?
-        } else {
-            loader
-                .load(aya::include_bytes_aligned!(concat!(
-                    env!("OUT_DIR"),
-                    "/sukima"
-                )))
-                .context("load XDP program")?
-        };
+        let ports = shared_ports.map_or([0, 0], |range| [*range.start(), *range.end()]);
+        let mut ebpf = EbpfLoader::new()
+            .override_global("ADDRESS", &octets, true)
+            .override_global("SHARED_PORTS", &ports, true)
+            .load(aya::include_bytes_aligned!(concat!(
+                env!("OUT_DIR"),
+                "/sukima"
+            )))
+            .context("load XDP program (requires BPF ring buffer support)")?;
         let program: &mut Xdp = ebpf
             .program_mut("sukima")
             .context("program sukima")?

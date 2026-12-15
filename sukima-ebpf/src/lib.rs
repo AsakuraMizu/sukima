@@ -9,6 +9,8 @@ const ICMP_LEN: usize = 8;
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
+const MORE_FRAGMENTS: u16 = 0x2000;
+const FRAGMENT_OFFSET: u16 = 0x1fff;
 
 /// What to do with an incoming frame before looking up a receive queue.
 #[derive(Debug, Eq, PartialEq)]
@@ -79,8 +81,11 @@ impl Frame<'_> {
         if !matches!(ip[9], TCP | UDP | ICMP) {
             return Action::Pass;
         }
-        // Fail closed on fragments and malformed headers only for protocols
-        // whose ownership depends on ports at this address.
+        // Later fragments carry no ports. The kernel cannot reassemble a
+        // reserved datagram without the first fragment, which we withhold.
+        if fragments(&ip) & FRAGMENT_OFFSET != 0 {
+            return Action::Pass;
+        }
         self.shared(&ip, address, ports).unwrap_or(Action::Drop)
     }
 
@@ -107,6 +112,11 @@ impl Frame<'_> {
             }
             // The quoted IP length describes the original datagram. Only
             // its first eight payload bytes are guaranteed, not a TCP header.
+            // RFC 792 allows a quote of fragment zero with MF set, but
+            // payload from a later fragment cannot identify a source port.
+            if fragments(&inner) & FRAGMENT_OFFSET != 0 {
+                return None;
+            }
             let inner_header = header_len(&inner)?;
             if total_len(&inner) < inner_header + 2
                 || total_len(ip) < header + ICMP_LEN + inner_header + 2
@@ -115,26 +125,36 @@ impl Frame<'_> {
             }
             u16::from_be_bytes(self.load(quote + inner_header)?)
         } else {
-            if total_len(ip) < header + 4 {
+            // Linux IPv4 BIG TCP uses a zero total length when the GSO
+            // packet no longer fits in the 16-bit field. Still bound the
+            // port read by the actual frame, never by Ethernet padding.
+            let len = total_len(ip);
+            let big_tcp = ip[9] == TCP && len == 0 && self.0.len() > u16::MAX as usize;
+            if len < header + 4 && !big_tcp {
                 return None;
             }
             u16::from_be_bytes(self.load(transport + 2)?)
         };
-        Some(if first <= port && port <= last {
-            Action::Redirect
-        } else {
+        Some(if port < first || port > last {
             Action::Pass
+        } else if fragments(ip) & MORE_FRAGMENTS != 0 {
+            // smoltcp has no reassembly support.
+            Action::Drop
+        } else {
+            Action::Redirect
         })
     }
 }
 
-/// Returns the header size only for unfragmented IPv4. MF or a nonzero
-/// offset disqualifies *every* fragment; DF alone is fine.
+#[inline(always)]
+fn fragments(ip: &[u8; 20]) -> u16 {
+    u16::from_be_bytes([ip[6], ip[7]])
+}
+
 #[inline(always)]
 fn header_len(ip: &[u8; 20]) -> Option<usize> {
     let len = usize::from(ip[0] & 0x0f) * 4;
-    let fragments = u16::from_be_bytes([ip[6], ip[7]]);
-    (ip[0] >> 4 == 4 && len >= 20 && fragments & 0x3fff == 0).then_some(len)
+    (ip[0] >> 4 == 4 && len >= 20).then_some(len)
 }
 
 #[inline(always)]
