@@ -34,6 +34,7 @@ pub const BODY_SIZE: usize = 256 << 10;
 pub struct Plan {
     /// The file's stem, such as `matrix`.
     pub name: String,
+    pub requires_vm: bool,
     pub scenarios: Vec<Scenario>,
     pub cases: Vec<Case>,
 }
@@ -42,8 +43,11 @@ impl Plan {
     /// Reads and checks the plan file at `path`.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let File { scenarios, cases } =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let File {
+            requires_vm,
+            scenarios,
+            cases,
+        } = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         let name = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -51,6 +55,7 @@ impl Plan {
             .to_owned();
         let plan = Self {
             name,
+            requires_vm,
             scenarios,
             cases,
         };
@@ -115,6 +120,8 @@ impl Plan {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    requires_vm: bool,
     scenarios: Vec<Scenario>,
     cases: Vec<Case>,
 }
@@ -224,6 +231,18 @@ impl Scenario {
             "agent" => self.agent.is_some(),
             _ => self.name == name,
         }
+    }
+
+    /// Check only the selected scenarios for guest support. Other scenarios
+    /// in the same file may require a host network namespace.
+    pub fn check_vm(&self) -> anyhow::Result<()> {
+        let config = RunConfig::new(self, "c0", Path::new("."))?;
+        if self.inbound || self.agent.is_some() || self.comparison || config.netns.is_some() {
+            bail!(
+                "VM hosts require outbound curl probes without comparison or a lab-managed netns"
+            );
+        }
+        Ok(())
     }
 
     pub fn upstream(
@@ -350,7 +369,7 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario)?;
+        let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm)?;
         topology.start_sukima(&env.sukima)?;
         let cacert = topology
             .ca()
@@ -521,6 +540,7 @@ pub type Probe = Result<(), String>;
 
 /// What a run needs besides the case.
 pub struct Env {
+    pub vm: bool,
     pub sukima: PathBuf,
     /// Parent of each case's config and log directory.
     pub work: PathBuf,

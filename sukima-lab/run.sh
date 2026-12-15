@@ -5,14 +5,20 @@
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$repo/target/sukima-lab
-docker build -t sukima-lab "$repo/sukima-lab"
+image=sukima-lab
+if [ "${1:-}" = --vm ]; then
+    image=sukima-lab-vm
+    docker build --target vm -t "$image" "$repo/sukima-lab"
+else
+    docker build -t "$image" "$repo/sukima-lab"
+fi
 
 # Interrupted or not, the lab's files go to the user afterwards; a trapped
 # signal still reaches docker, unlike an ignored one.
 trap : INT TERM
 status=0
-docker run --rm --init --privileged --network none -v "$repo:$repo" -w "$repo" sukima-lab \
+docker run --rm --init --privileged --network none -v "$repo:$repo" -w "$repo" "$image" \
     "$repo/target/debug/sukima-lab" "$@" || status=$?
-docker run --rm --network none -v "$repo:$repo" sukima-lab \
-    sh -c '[ ! -e "$1" ] || chown -R "$2" "$1"' sh "$work" "$(id -u):$(id -g)"
+docker run --rm --network none -v "$repo:$repo" --entrypoint sh "$image" \
+    -c '[ ! -e "$1" ] || chown -R "$2" "$1"' sh "$work" "$(id -u):$(id -g)"
 exit "$status"

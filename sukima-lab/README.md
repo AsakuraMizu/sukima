@@ -4,7 +4,7 @@ The lab runs plans. Each plan in [plans/](plans/) runs each selected case in eac
 
 [matrix.toml](plans/matrix.toml) crosses the general faults with every entry point. The other plans pair targeted cases with the scenarios they apply to, such as DNS failover or a client cut off in flight.
 
-By default, [run.sh](run.sh) runs the default scenarios in every plan. Pass plan files to run only those. For example, from the repository root after `cargo build`:
+By default, [run.sh](run.sh) runs the default scenarios in every shared-kernel plan. Pass plan files to run only those. For example, from the repository root after `cargo build`:
 
 ```sh
 ./sukima-lab/run.sh sukima-lab/plans/dns.toml
@@ -77,6 +77,18 @@ The lab runs the same conversation twice against a local aimock using a dummy AP
 The `agent-reverse-tcp` scenario selects Claude Code with `agent = "claude-code"`. After the agent deletes the default route, the direct session loses contact with aimock. Through sukima, the agent reports the curl error, receives the repair command and reports a successful probe.
 
 The lab checks the conversation in aimock's journal and independently verifies connectivity from the host. Each run's `direct/` and `sukima/` directories contain `journal.json` and the client trace (`agent.jsonl`).
+
+## VM hosts
+
+Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). It checks a baseline, changes `net.core.netdev_max_backlog` and cycles the virtio NIC. After the link cycle removes the default route, only the request through sukima should complete.
+
+- Pass `--vm` first. With no plan files, it selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
+- Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway scripts still share the Docker host's kernel.**
+- To run other plans in a VM, name them explicitly and select outbound curl scenarios without `comparison` or a `{netns}` placeholder. For example, `./sukima-lab/run.sh --vm sukima-lab/plans/matrix.toml --scenario reverse-tcp`.
+
+The image build downloads QEMU and an Ubuntu kernel. Tests run offline with software emulation. Each run boots a fresh diskless guest with one NIC connected by TAP to its gateway. Commands and logs use the serial port and a virtio-9p share of the run directory.
+
+On failure or Ctrl-C, the guest is discarded. Check `console.log` for boot messages, `qemu.log` for emulator errors and `control/` for the boot ID, interfaces, scripts and command results.
 
 ## Results
 

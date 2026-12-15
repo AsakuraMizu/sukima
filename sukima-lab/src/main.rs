@@ -1,12 +1,13 @@
 //! sukima-lab: runs the cases of each plan against sukima in each scenario
 //! selected from the same plan, each run in a fresh set of network
-//! namespaces. Meant to run as root inside a disposable container (see
-//! run.sh).
+//! namespaces or with a VM host. Meant to run as root inside a disposable
+//! container (see run.sh).
 
 mod agent;
 mod case;
 mod stream;
 mod topology;
+mod vm;
 
 use std::{
     fmt, fs, io,
@@ -30,8 +31,11 @@ use crate::case::{Case, Env, Paths, Plan, Probe, Scenario};
 #[derive(Parser)]
 struct Args {
     /// Plan files with scenarios and cases. Omit for every plan in
-    /// `sukima-lab/plans`.
+    /// `sukima-lab/plans` for the selected backend.
     plans: Vec<PathBuf>,
+    /// Boot a separate QEMU guest for each run. Pass first to run.sh.
+    #[arg(long)]
+    vm: bool,
     /// Select a scenario by name or group: `all` (non-comparison scenarios),
     /// `comparison`, or `agent`. Repeat to combine. Omit for each plan's
     /// defaults.
@@ -40,9 +44,9 @@ struct Args {
     /// Only run cases whose name contains this.
     #[arg(long)]
     filter: Option<String>,
-    /// Runs at once.
-    #[arg(short, long, default_value_t = 16)]
-    jobs: usize,
+    /// Runs at once (16 for netns, 2 for VM).
+    #[arg(short, long)]
+    jobs: Option<usize>,
     /// Timeout per request or agent session in seconds (at least 1).
     #[arg(long = "timeout")]
     timeout_secs: Option<NonZeroU64>,
@@ -66,11 +70,15 @@ struct Run<'a> {
 fn main() -> anyhow::Result<ExitCode> {
     let Args {
         plans: mut paths,
+        vm,
         scenario: names,
         filter,
         jobs,
         timeout_secs,
     } = Args::parse();
+    if vm && !Path::new("/opt/vm/kernel").is_file() {
+        bail!("pass --vm first to ./sukima-lab/run.sh");
+    }
     let discover = paths.is_empty();
     if discover {
         for entry in fs::read_dir(PLANS).with_context(|| format!("read {PLANS}"))? {
@@ -81,10 +89,17 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         paths.sort();
     }
-    let plans = paths
-        .iter()
-        .map(|path| Plan::load(path))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut plans = Vec::new();
+    for path in paths {
+        let plan = Plan::load(&path)?;
+        if discover && plan.requires_vm != vm {
+            continue;
+        }
+        if plan.requires_vm && !vm {
+            bail!("{} requires ./sukima-lab/run.sh --vm", path.display());
+        }
+        plans.push(plan);
+    }
     if let Some(name) = names.iter().find(|name| {
         !plans
             .iter()
@@ -112,6 +127,13 @@ fn main() -> anyhow::Result<ExitCode> {
         if scenarios.is_empty() || cases.is_empty() {
             continue;
         }
+        if vm {
+            for scenario in &scenarios {
+                scenario
+                    .check_vm()
+                    .with_context(|| format!("{}: scenario {}", plan.name, scenario.name))?;
+            }
+        }
         let scenario_names: Vec<&str> = scenarios.iter().map(|s| s.name.as_str()).collect();
         summary.push(format!(
             "{}: {} cases in {}",
@@ -132,6 +154,7 @@ fn main() -> anyhow::Result<ExitCode> {
     }
 
     let env = Env {
+        vm,
         sukima: std::env::current_exe()?.with_file_name("sukima"),
         // Absolute, since some services change directory after starting.
         work: std::env::current_dir()?.join(WORK),
@@ -141,7 +164,7 @@ fn main() -> anyhow::Result<ExitCode> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let jobs = jobs.max(1);
+    let jobs = jobs.unwrap_or(if vm { 2 } else { 16 }).max(1);
     for line in &summary {
         println!("{line}");
     }

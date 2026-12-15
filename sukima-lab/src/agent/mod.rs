@@ -92,7 +92,7 @@ cd "$root/work"
         let attempt = |path: &str, binary: Option<&Path>| -> anyhow::Result<Probe> {
             let dir = dir.join(path);
             fs::create_dir(&dir)?;
-            let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario)?;
+            let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm)?;
             let base = if let Some(binary) = binary {
                 topology.start_sukima(binary)?;
                 &topology.config.probe

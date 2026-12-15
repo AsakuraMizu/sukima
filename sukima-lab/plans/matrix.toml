@@ -280,7 +280,8 @@ name = "queues-added"
 apply = '''
 set -eu
 stack=$(ip link show dev eth0 | grep -c xdp || true)
-ethtool -L eth0 rx 4 tx 4
+# virtio-net uses combined queues, veth has separate RX and TX queues.
+ethtool -L eth0 rx 4 tx 4 2>/dev/null || ethtool -L eth0 combined 4
 [ "$stack" -gt 0 ] || exit 0
 for _ in $(seq 100); do
     [ "$(ss -H --xdp | wc -l)" -eq 4 ] && exit 0

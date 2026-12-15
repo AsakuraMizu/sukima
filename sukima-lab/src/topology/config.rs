@@ -19,7 +19,7 @@ pub struct RunConfig {
     pub(super) prepare: Option<String>,
     pub(super) dnsmasq: Option<Vec<String>>,
     /// Namespace to create before `prepare` if the scenario uses `{netns}`.
-    pub(super) netns: Option<String>,
+    pub netns: Option<String>,
     pub(super) listen: Option<SocketAddr>,
     /// sukima's unix socket endpoint, kept in `/tmp` so deep
     /// repository paths do not exceed `SUN_LEN`.
