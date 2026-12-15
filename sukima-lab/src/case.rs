@@ -103,6 +103,9 @@ fn default_upstream() -> String {
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
+    /// Share the host's IPv4 address and reserve a port range for sukima.
+    #[serde(default)]
+    shared: bool,
     /// Whether the lab runs in this scenario when given none.
     #[serde(default, rename = "default")]
     is_default: bool,
@@ -136,6 +139,8 @@ pub struct Case {
     pub name: String,
     /// Shell script run in the host after sukima is up; none for a baseline.
     pub apply: Option<String>,
+    /// Shell script run in the gateway right after `apply`.
+    gw: Option<String>,
     /// Whether the direct request still completes after `apply`. Most cases
     /// are meant to break the host; one that does not is not the case it
     /// means to be.
@@ -167,7 +172,7 @@ impl Case {
 
     /// Returns whether the direct request should complete.
     pub fn expects_direct(&self) -> bool {
-        self.apply.is_none() || self.direct_reachable
+        (self.apply.is_none() && self.gw.is_none()) || self.direct_reachable
     }
 
     /// Builds a fresh topology under `prefix`, starts sukima, applies the case
@@ -184,7 +189,8 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology = Topology::build(prefix, dir, &fixtures, scenario.origin()?)?;
+        let mut topology =
+            Topology::build(prefix, dir, &fixtures, scenario.origin()?, scenario.shared)?;
         let sukima_probe = scenario
             .probe
             .replace("{listen}", SUKIMA_LISTEN)
@@ -192,6 +198,9 @@ impl Case {
         topology.start_sukima(&env.sukima, &scenario.upstream)?;
         if let Some(script) = &self.apply {
             topology.host.run(script).context("apply")?;
+        }
+        if let Some(script) = &self.gw {
+            topology.run_gw(script).context("gw")?;
         }
         let cacert = topology
             .ca()

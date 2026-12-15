@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! host (sukima, curl) --eth0-- gw (router, DNS) --eth1-- origin (model API mock, example.com)
-//!  192.0.2.2, .10              192.0.2.1 / 198.51.100.1    198.51.100.2 :80 http or :443 https
+//!  192.0.2.2 (+ .10 if dedicated)  192.0.2.1 / 198.51.100.1    198.51.100.2 :80 http or :443 https
 //! ```
 //!
 //! An https origin serves the mock with a certificate from a CA made for the
@@ -32,8 +32,8 @@ const ORIGIN_KEY: &str = "origin.key";
 /// The origin's TLS terminator, which serves the mock over https, in the case
 /// directory.
 const TLS_TERMINATOR: &str = "tls-terminator.js";
-/// sukima's own address in the host's subnet.
-const SUKIMA_ADDRESS: &str = "192.0.2.10/24";
+/// The inclusive TCP/UDP reservation in shared-address scenarios.
+const SHARED_PORTS: (u16, u16) = (50000, 50127);
 /// sukima's TCP endpoint in the host.
 pub const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
 /// sukima's log in the case directory.
@@ -71,6 +71,7 @@ pub struct Topology {
     /// The certificate of the CA that issued the origin's, for an https
     /// origin.
     ca: Option<PathBuf>,
+    shared: bool,
     /// Killed before the namespaces are deleted, so none keeps a namespace
     /// alive.
     children: Vec<Child>,
@@ -95,11 +96,13 @@ impl Topology {
         dir: PathBuf,
         fixtures: &Path,
         origin: Origin,
+        shared: bool,
     ) -> anyhow::Result<Self> {
         let mut topology = Self {
             dir,
             socket: PathBuf::from(format!("/tmp/sukima-{}-{prefix}.sock", std::process::id())),
             ca: None,
+            shared,
             children: vec![],
             host: Node::create(format!("{prefix}-host"))?,
             gw: Node::create(format!("{prefix}-gw"))?,
@@ -113,6 +116,13 @@ impl Topology {
             "ip link set lo up && ip link set eth0 up && ip addr add 192.0.2.2/24 dev eth0 && ip \
              route add default via 192.0.2.1",
         )?;
+        if shared {
+            // Reserve before even the readiness check can allocate a port.
+            let (first, last) = SHARED_PORTS;
+            t.host.run(&format!(
+                "sysctl -qw net.ipv4.ip_local_reserved_ports={first}-{last}"
+            ))?;
+        }
         let etc = t.host.etc();
         fs::create_dir_all(&etc)?;
         fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.1\n")?;
@@ -251,9 +261,15 @@ impl Topology {
     /// requests.
     pub fn start_sukima(&mut self, binary: &Path, upstream: &str) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
+        let addressing = if self.shared {
+            let (first, last) = SHARED_PORTS;
+            format!("address = \"192.0.2.2/24\"\nshared-ports = [{first}, {last}]")
+        } else {
+            "address = \"192.0.2.10/24\"".to_owned()
+        };
         let mut text = format!(
             r#"interface = "eth0"
-address = "{SUKIMA_ADDRESS}"
+{addressing}
 gateway = "192.0.2.1"
 dns = ["192.0.2.1"]
 listen = "{SUKIMA_LISTEN}"
@@ -278,6 +294,11 @@ upstream = "{upstream}"
         });
         self.children.push(child);
         ready
+    }
+
+    /// Runs a shell script in the gateway, failing on a non-zero exit.
+    pub fn run_gw(&self, script: &str) -> anyhow::Result<()> {
+        self.gw.run(script)
     }
 }
 

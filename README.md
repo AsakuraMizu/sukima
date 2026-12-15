@@ -17,7 +17,7 @@ harness ──(loopback TCP / Unix socket)──▶ sukima ingress ──▶ smo
   - `CONNECT` and SOCKS5 (`socks5h://` semantics, DNS resolved by `sukima`) open TCP tunnels to the requested target.
   - Plain HTTP forward proxying is rejected with `400 Bad Request`.
 - **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
-- **Reattachment**: the XDP attachment and AF_XDP sockets are tracked by interface name via netlink and rebuilt on interface replacement or queue-count changes without tearing down the userspace stack.
+- **Reattachment**: `sukima` tracks the interface by name via netlink. A receive queue count change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
 
 See [docs/design.md](docs/design.md) for system invariants, trade-offs, and known residual dependencies.
 
@@ -34,7 +34,7 @@ cargo build
 
 ## Running
 
-Copy and edit [`config.example.toml`](config.example.toml), then start `sukima` with `CAP_BPF` and `CAP_NET_ADMIN` (or as root):
+Both address modes require Linux 5.8 or later with BPF ring buffer support. Copy and edit [`config.example.toml`](config.example.toml), then start `sukima` with `CAP_BPF` and `CAP_NET_ADMIN` (or as root):
 
 ```sh
 sudo ./target/debug/sukima config.toml
@@ -44,7 +44,24 @@ Log verbosity is controlled by `RUST_LOG` (default: `info`).
 
 Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
 
+### Sharing the host's IPv4 address
+
+By default `address` must be a separate address on the same subnet. To share the host's static IPv4 address, set both of these fields in the top level of the config. The gateway must be inside the configured prefix; a `/32` with an off-prefix on-link gateway is unsupported.
+
+```toml
+address = "192.0.2.2/24"
+shared-ports = [50000, 50127]
+```
+
+Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`.
+
+The host keeps ARP, ICMP and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. In either address mode, gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
+
+`sukima` does not reassemble IPv4 fragments. In shared mode XDP drops the first fragment of reserved traffic or an incomplete header that prevents classification. Other first fragments and all later fragments pass to the host. Later fragments can occupy the kernel's reassembly cache until they expire.
+
 ## Testing
+
+Run `cargo test` for the userspace tests and `cargo test -p sukima-ebpf --lib` for the packet classifier. Neither requires a network attachment.
 
 `sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
 In scenarios with an `https://` upstream, such as `reverse-https-tcp`, the origin serves the mock only over HTTPS, with a certificate from a CA the lab makes for the run.
@@ -58,7 +75,7 @@ cargo build
 
 Useful flags:
 
-- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`).
+- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`).
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3`).

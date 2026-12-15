@@ -2,12 +2,14 @@
 //! runs it; the attachment to the interface, TCP connections and UDP sockets
 //! live in the submodules.
 
+mod arp;
 mod link;
 mod tcp;
 mod udp;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     future::poll_fn,
     hash::{BuildHasher as _, RandomState},
     io,
@@ -23,6 +25,7 @@ use compio::{runtime::fd::PollFd, time};
 use futures_util::{FutureExt as _, future, select};
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
+    socket::Socket,
     time::Instant,
     wire::{EthernetAddress, IpCidr},
 };
@@ -31,10 +34,10 @@ use self::link::{Events, Link, Seen};
 pub use self::{tcp::TcpStream, udp::UdpSocket};
 use crate::{config::Config, xsk::Detached};
 
-/// How often the stack tries to attach while it has no link.
+/// How often the stack retries missing attachments or socket bindings.
 const ATTACH_RETRY: Duration = Duration::from_millis(200);
-/// Local ports of the stack's sockets: the dynamic port range of RFC 6335.
-const PORTS: RangeInclusive<u16> = 49152..=65535;
+/// Local ports with a dedicated address: the dynamic port range of RFC 6335.
+const DEFAULT_PORTS: RangeInclusive<u16> = 49152..=65535;
 
 /// Handle to the stack, shared by the driver and every stream on the single
 /// runtime thread.
@@ -49,30 +52,13 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// Attaches sukima to the configured interface and opens the stack on it.
-    pub fn start(config: &Config) -> anyhow::Result<Self> {
-        let link = Link::attach(&config.interface, config.address.address())?;
-        Ok(Self::new(config, link.device.mac(), Some(link), PORTS))
-    }
-
-    /// Opens the stack with `mac` on `link`, or detached without one. Its
-    /// sockets take local ports from `ports`.
-    fn new(
-        config: &Config,
-        mac: EthernetAddress,
-        mut link: Option<Link>,
-        ports: RangeInclusive<u16>,
-    ) -> Self {
-        assert!(
-            *ports.start() > 0 && !ports.is_empty(),
-            "invalid local port range {ports:?}"
-        );
-        let seed = RandomState::new().hash_one(());
+    /// Opens the stack with `mac` on `link`, or detached without one.
+    fn new(config: &Config, mac: EthernetAddress, mut link: Option<Link>) -> Self {
         let mut iface_config = IfaceConfig::new(mac.into());
-        iface_config.random_seed = seed;
+        iface_config.random_seed = RandomState::new().hash_one(());
         let mut detached = Detached::default();
-        let mut iface = match &mut link {
-            Some(link) => Interface::new(iface_config, &mut link.device, Instant::ZERO),
+        let mut iface = match link.as_mut().and_then(|link| link.device.as_mut()) {
+            Some(device) => Interface::new(iface_config, device, Instant::ZERO),
             None => Interface::new(iface_config, &mut detached, Instant::ZERO),
         };
         iface.update_ip_addrs(|addrs| {
@@ -85,20 +71,23 @@ impl Stack {
             .add_default_ipv4_route(config.gateway)
             .expect("one route fits");
 
+        let mut state = State {
+            iface,
+            interface: config.interface.clone(),
+            address: config.address.address(),
+            gateway: config.gateway,
+            link,
+            attach_error: None,
+            detached,
+            sockets: SocketSet::new(vec![]),
+            closing: vec![],
+            next_tcp_port: 0,
+            shared_ports: config.shared_ports.clone(),
+            epoch: std_time::Instant::now(),
+        };
+        state.next_tcp_port = random_port(state.ports());
         Self {
-            state: Rc::new(RefCell::new(State {
-                iface,
-                interface: config.interface.clone(),
-                address: config.address.address(),
-                link,
-                attach_error: None,
-                detached,
-                sockets: SocketSet::new(vec![]),
-                closing: vec![],
-                next_port: tcp::first_port(seed, &ports),
-                ports,
-                epoch: std_time::Instant::now(),
-            })),
+            state: Rc::new(RefCell::new(state)),
             kick: Rc::default(),
         }
     }
@@ -110,6 +99,7 @@ impl Stack {
         let config = Config {
             interface: "sukima-test".into(),
             address: smoltcp::wire::Ipv4Cidr::new(Ipv4Addr::new(192, 0, 2, 10), 24),
+            shared_ports: Some(ports),
             gateway: Ipv4Addr::new(192, 0, 2, 1),
             dns: vec![],
             listen: None,
@@ -118,24 +108,39 @@ impl Stack {
             hosts: Default::default(),
             experiment: Default::default(),
         };
-        Self::new(&config, EthernetAddress([2, 0, 0, 0, 0, 1]), None, ports)
+        Self::new(&config, EthernetAddress([2, 0, 0, 0, 0, 1]), None)
     }
 
-    /// Runs the stack: processes frames whenever an AF_XDP socket is readable,
-    /// a stream kicks it, or a smoltcp timer expires, and keeps the attachment
-    /// in line with the interface. Returns only on error.
+    /// Runs the stack on incoming frames, socket activity and timer expiry,
+    /// keeping the attachment in line with the interface. Returns only on
+    /// error.
     pub async fn drive(&self) -> io::Result<()> {
         let mut events = Events::open()?;
         loop {
-            // PollFd owns what it polls, so it gets duplicates of the sockets.
-            let sockets = match &self.state.borrow().link {
-                Some(link) => link
-                    .device
-                    .sockets()
-                    .map(|(_, fd)| fd.try_clone_to_owned().and_then(PollFd::new))
-                    .collect::<io::Result<Vec<_>>>()?,
-                None => vec![],
-            };
+            // PollFd owns what it polls. Duplicate descriptors so the stack
+            // isn't borrowed across the wait.
+            let inputs = self
+                .state
+                .borrow()
+                .link
+                .iter()
+                .flat_map(Link::inputs)
+                .map(|fd| fd.try_clone_to_owned().and_then(PollFd::new))
+                .collect::<io::Result<Vec<_>>>()?;
+            // Keep the retry deadline across kicks and smoltcp timers.
+            // A transient sysfs error also needs a retry, even if the old
+            // sockets are still usable.
+            let needs_retry = inputs.is_empty() || self.state.borrow().attach_error.is_some();
+            let mut retry = pin!(
+                async {
+                    if needs_retry {
+                        time::sleep(ATTACH_RETRY).await
+                    } else {
+                        future::pending().await
+                    }
+                }
+                .fuse()
+            );
             let seen = loop {
                 let delay = self.poll();
                 let timer = async {
@@ -145,24 +150,15 @@ impl Stack {
                     }
                 };
                 let frames = async {
-                    if sockets.is_empty() {
+                    if inputs.is_empty() {
                         future::pending().await
                     } else {
-                        future::select_all(sockets.iter().map(|s| Box::pin(s.read_ready())))
+                        future::select_all(inputs.iter().map(|s| Box::pin(s.read_ready())))
                             .await
                             .0
                     }
                 };
-                // Without sockets there is no link: try to attach again from
-                // time to time.
-                let retry = async {
-                    if sockets.is_empty() {
-                        time::sleep(ATTACH_RETRY).await
-                    } else {
-                        future::pending().await
-                    }
-                };
-                let (mut is_notified, mut is_retry_due) = (false, false);
+                let mut is_notified = false;
                 select! {
                     ready = pin!(frames.fuse()) => ready?,
                     () = pin!(self.kicked().fuse()) => {}
@@ -171,10 +167,7 @@ impl Stack {
                         ready?;
                         is_notified = true;
                     }
-                    () = pin!(retry.fuse()) => is_retry_due = true,
-                }
-                if is_retry_due {
-                    break Seen::default();
+                    () = retry => break Seen::default(),
                 }
                 if is_notified {
                     let state = self.state.borrow();
@@ -187,7 +180,7 @@ impl Stack {
             };
             // The duplicates would keep the old sockets, and the queues they
             // are bound to, from being released.
-            drop(sockets);
+            drop(inputs);
             self.reconcile(seen);
         }
     }
@@ -198,14 +191,29 @@ impl Stack {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         let now = Instant::from_micros(state.epoch.elapsed().as_micros() as i64);
-        match &mut state.link {
-            Some(link) => state.iface.poll(now, &mut link.device, &mut state.sockets),
-            None => state
+        let probe_delay = if let Some(link) = &mut state.link
+            && let Some(device) = &mut link.device
+        {
+            if let Some(arp) = &mut link.arp {
+                arp.receive(now, &mut state.iface, device, &mut state.sockets);
+            }
+            state.iface.poll(now, device, &mut state.sockets);
+            let active = has_work(&state.sockets);
+            link.probe.refresh(now, &state.iface, device, active)
+        } else {
+            state
                 .iface
-                .poll(now, &mut state.detached, &mut state.sockets),
+                .poll(now, &mut state.detached, &mut state.sockets);
+            None
         };
         tcp::reap(state);
-        state.iface.poll_delay(now, &state.sockets).map(Into::into)
+        state
+            .iface
+            .poll_delay(now, &state.sockets)
+            .into_iter()
+            .chain(probe_delay)
+            .min()
+            .map(Into::into)
     }
 
     /// Resolves when a socket queued work since the last call.
@@ -234,9 +242,12 @@ struct State {
     iface: Interface,
     /// Interface sukima attaches to, by name, so that a replacement is found.
     interface: String,
-    /// sukima's own address, which the XDP program steals frames for.
+    /// The configured address, retained across interface replacements.
     address: Ipv4Addr,
-    /// None while the interface is gone or attaching to it failed.
+    /// Next hop to probe independently of the host's neighbor table.
+    gateway: Ipv4Addr,
+    /// None while the interface is gone or attaching to it failed. The XDP
+    /// attachment outlives individual AF_XDP bindings.
     link: Option<Link>,
     /// Why the last attempt to attach failed, so that a repeated failure is
     /// reported once.
@@ -246,12 +257,46 @@ struct State {
     sockets: SocketSet<'static>,
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
-    next_port: u16,
-    /// Local ports the stack's sockets may use.
-    ports: RangeInclusive<u16>,
+    next_tcp_port: u16,
+    /// The same reservation governs local sockets and every XDP attachment.
+    shared_ports: Option<RangeInclusive<u16>>,
     /// Start of smoltcp's time, on the monotonic clock so that steps of the
     /// wall clock do not move its timers.
     epoch: std_time::Instant,
+}
+
+impl State {
+    fn ports(&self) -> &RangeInclusive<u16> {
+        self.shared_ports.as_ref().unwrap_or(&DEFAULT_PORTS)
+    }
+
+    /// Searches the range once, wrapping at its end. Each protocol reports
+    /// only its own sockets' ports, so TCP and UDP can use the same number.
+    fn free_port(&self, first: u16, port_of: impl Fn(&Socket<'_>) -> Option<u16>) -> Option<u16> {
+        let used: HashSet<_> = self
+            .sockets
+            .iter()
+            .filter_map(|(_, socket)| port_of(socket))
+            .collect();
+        (first..=*self.ports().end())
+            .chain(*self.ports().start()..first)
+            .find(|port| !used.contains(port))
+    }
+}
+
+/// Whether a connection or DNS query may depend on the gateway.
+fn has_work(sockets: &SocketSet<'_>) -> bool {
+    sockets.iter().any(|(_, socket)| match socket {
+        Socket::Tcp(tcp) => tcp.is_active(),
+        Socket::Udp(_) => true,
+    })
+}
+
+/// Picks a starting port in the inclusive range.
+fn random_port(ports: &RangeInclusive<u16>) -> u16 {
+    let len = u64::from(ports.end() - ports.start()) + 1;
+    let offset = RandomState::new().hash_one(()) % len;
+    ports.start() + offset as u16
 }
 
 /// Wakes the driver when a socket has new work for the stack outside of

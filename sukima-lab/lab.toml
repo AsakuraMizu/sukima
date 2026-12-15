@@ -8,6 +8,7 @@
 # https on port 443, with a certificate from a CA the lab makes for the run, and the mock itself
 # listens only on the origin's loopback, so such a run cannot pass over plaintext; sukima trusts
 # the CA through [experiment] upstream-ca, and curl through --cacert.
+# A shared scenario reserves ports in the host namespace and runs sukima on 192.0.2.2.
 
 # Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
 # proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.
@@ -47,9 +48,16 @@ probe = "--unix-socket {socket} --proxytunnel --proxy http://localhost http://ex
 name = "socks5-unix"
 probe = "--proxy socks5h://localhost{socket} http://example.com/v1/messages"
 
+[[scenarios]]
+name = "shared-unix"
+default = true
+shared = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+
 # Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
 # host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,
 # and fails the lab once sukima passes it.
+# apply runs in the host; gw, if given, runs in the gateway right after it.
 
 [[cases]]
 name = "baseline"
@@ -65,6 +73,59 @@ apply = "ip route del default"
 [[cases]]
 name = "gateway-neighbor-poisoned"
 apply = "ip neigh replace 192.0.2.1 lladdr 02:00:00:00:00:01 dev eth0 nud permanent"
+
+[[cases]]
+name = "host-neighbors-cold"
+direct_reachable = true
+apply = '''
+set -eu
+# The host must resolve both the DNS server and a fresh neighbor that sukima never probes.
+ip route add 198.51.100.2/32 via 192.0.2.54
+ip neigh flush dev eth0
+'''
+gw = "ip addr add 192.0.2.54/24 dev eth0"
+
+[[cases]]
+name = "address-deleted-cold-gateway"
+apply = '''
+set -eu
+# Warm sukima's own mapping before the gateway stops answering requests.
+curl -sSf -o /dev/null -m 3 http://127.0.0.1:7890/health
+ip addr del 192.0.2.2/24 dev eth0
+'''
+gw = '''
+set -eu
+# Probes must not preheat the return path. Flush both potential addresses:
+# the gateway must ask for sukima's address and receive its reply.
+nft 'add table arp test; add chain arp test in { type filter hook input priority 0; }
+    add rule arp test in iifname "eth0" arp operation request drop'
+ip -4 neigh flush dev eth0
+test -z "$(ip -4 neigh show dev eth0)"
+'''
+
+[[cases]]
+name = "gateway-mac-changed"
+apply = '''
+set -eu
+# Cache the old MAC and silence the host.
+curl -sSf -o /dev/null -m 3 http://127.0.0.1:7890/health
+ip addr del 192.0.2.2/24 dev eth0
+'''
+gw = '''
+set -eu
+# Preserve the return path across the MAC change. Only sukima's own probes
+# can reveal the new MAC; reject IP frames still sent to the old one.
+peers=$(ip -4 neigh show dev eth0 | sed -n 's/^\([^ ]*\) lladdr \([^ ]*\) .*/\1 \2/p')
+test -n "$peers"
+nft 'add table arp test; add chain arp test out { type filter hook output priority 0; }
+    add rule arp test out oifname "eth0" arp operation request drop
+    add table netdev mac; add chain netdev mac in { type filter hook ingress device eth0 priority 0; }
+    add rule netdev mac in ether type ip ether daddr != 02:00:00:00:01:23 drop'
+ip link set eth0 address 02:00:00:00:01:23
+echo "$peers" | while read -r addr mac; do
+    ip neigh replace "$addr" lladdr "$mac" dev eth0 nud permanent
+done
+'''
 
 [[cases]]
 name = "resolver-unreachable"

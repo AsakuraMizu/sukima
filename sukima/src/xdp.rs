@@ -1,12 +1,12 @@
 //! Loading the XDP program that steals sukima's frames and attaching it to the
 //! interface.
 
-use std::{ffi::CString, net::Ipv4Addr, os::fd::BorrowedFd};
+use std::{net::Ipv4Addr, ops::RangeInclusive, os::fd::BorrowedFd};
 
 use anyhow::Context as _;
 use aya::{
     Ebpf, EbpfLoader,
-    maps::XskMap,
+    maps::{MapData, RingBuf, XskMap},
     programs::{Xdp, XdpMode},
 };
 
@@ -18,24 +18,36 @@ pub struct Program(Ebpf);
 impl Program {
     /// Attaches in generic mode, which works on every driver and still runs
     /// before tc and netfilter.
-    pub fn attach(interface: &str, address: Ipv4Addr) -> anyhow::Result<Self> {
+    pub fn attach(
+        ifindex: u32,
+        address: Ipv4Addr,
+        shared_ports: Option<&RangeInclusive<u16>>,
+    ) -> anyhow::Result<Self> {
         let octets = address.octets();
+        let ports = shared_ports.map_or([0, 0], |range| [*range.start(), *range.end()]);
         let mut ebpf = EbpfLoader::new()
             .override_global("ADDRESS", &octets, true)
+            .override_global("SHARED_PORTS", &ports, true)
             .load(aya::include_bytes_aligned!(concat!(
                 env!("OUT_DIR"),
                 "/sukima"
             )))
-            .context("load XDP program")?;
+            .context("load XDP program (requires BPF ring buffer support)")?;
         let program: &mut Xdp = ebpf
             .program_mut("sukima")
             .context("program sukima")?
             .try_into()?;
         program.load().context("verify XDP program")?;
         program
-            .attach(CString::new(interface)?.as_c_str(), XdpMode::Skb)
-            .with_context(|| format!("attach XDP program to {interface}"))?;
+            .attach(ifindex, XdpMode::Skb)
+            .with_context(|| format!("attach XDP program to interface {ifindex}"))?;
         Ok(Self(ebpf))
+    }
+
+    /// Takes the shared program's single consumer of mirrored ARP frames.
+    pub fn take_arp(&mut self) -> anyhow::Result<RingBuf<MapData>> {
+        let map = self.0.take_map("ARP").context("map ARP")?;
+        RingBuf::try_from(map).context("open ARP ring buffer")
     }
 
     /// Directs frames arriving on `queue` to the AF_XDP socket `fd`.
