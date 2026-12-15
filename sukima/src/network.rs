@@ -70,6 +70,18 @@ impl Network {
         })
     }
 
+    /// Builds a network on the host's own transport and resolver, with the
+    /// static `hosts`, for tests that run unprivileged.
+    #[cfg(test)]
+    pub fn kernel(hosts: HashMap<String, Ipv4Addr>) -> Self {
+        Self {
+            hosts,
+            resolver: Resolver::System,
+            transport: Transport::Kernel,
+            sukima: None,
+        }
+    }
+
     /// Runs sukima's stack if the network uses it. Returns only on error.
     pub async fn drive(&self) -> io::Result<()> {
         match &self.sukima {

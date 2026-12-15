@@ -3,15 +3,27 @@
 # the origin both directly and through sukima, the way the scenario says. A run passes when the
 # request through sukima completes. The direct request checks the case itself: it must fail, unless
 # the case sets direct_reachable = true; otherwise the run is invalid. The host's interface is eth0,
-# its address 192.0.2.2/24 and its gateway 192.0.2.1.
+# its address 192.0.2.2/24 and its gateway 192.0.2.1. The origin, example.com, serves a model API
+# mock over http on port 80. In scenarios with an https:// upstream, it serves the mock only over
+# https on port 443, with a certificate from a CA the lab makes for the run, and the mock itself
+# listens only on the origin's loopback, so such a run cannot pass over plaintext; sukima trusts
+# the CA through [experiment] upstream-ca, and curl through --cacert.
 
-# Scenarios: how the client reaches sukima. probe holds the curl arguments that send the request to
-# the origin through sukima; {listen} and {socket} stand for sukima's TCP and unix socket endpoints.
-# The lab runs in the default ones when given none.
+# Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
+# proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.
+# probe holds the curl arguments that send the request to the origin through sukima; {listen} and
+# {socket} stand for sukima's TCP and unix socket endpoints. The lab runs in the default ones when
+# given none.
 
 [[scenarios]]
 name = "reverse-tcp"
 default = true
+probe = "http://{listen}/v1/messages"
+
+[[scenarios]]
+name = "reverse-https-tcp"
+default = true
+upstream = "https://example.com"
 probe = "http://{listen}/v1/messages"
 
 [[scenarios]]
@@ -130,6 +142,7 @@ name = "nft-output-drop-loopback"
 apply = "nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }'"
 known = { reason = "the TCP hop to sukima's endpoint passes the host's firewall", scenarios = [
     "reverse-tcp",
+    "reverse-https-tcp",
     "connect-tcp",
     "socks5-tcp",
 ] }

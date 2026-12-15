@@ -52,7 +52,7 @@ impl Stack {
                     Poll::Ready(Ok(()))
                 }
                 tcp::State::Closed => {
-                    Poll::Ready(Err(if start.elapsed() >= CONNECT_TIMEOUT.into() {
+                    Poll::Ready(Err(if Duration::from(start.elapsed()) >= CONNECT_TIMEOUT {
                         io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("connect to {addr} timed out"),

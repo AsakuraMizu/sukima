@@ -2,8 +2,12 @@
 //!
 //! ```text
 //! host (sukima, curl) --eth0-- gw (router, DNS) --eth1-- origin (model API mock, example.com)
-//!  192.0.2.2, .10              192.0.2.1 / 198.51.100.1    198.51.100.2
+//!  192.0.2.2, .10              192.0.2.1 / 198.51.100.1    198.51.100.2 :80 http or :443 https
 //! ```
+//!
+//! An https origin serves the mock with a certificate from a CA made for the
+//! run, which sukima and curl trust; the mock itself then listens only on the
+//! origin's loopback.
 
 use std::{
     fs,
@@ -13,8 +17,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
 
+/// The certificate of the CA that issued the origin's, in the case directory.
+const ORIGIN_CA: &str = "ca.pem";
+/// The origin's certificate, in the case directory.
+const ORIGIN_CERT: &str = "origin.pem";
+/// The origin's private key, in the case directory.
+const ORIGIN_KEY: &str = "origin.key";
+/// The origin's TLS terminator, which serves the mock over https, in the case
+/// directory.
+const TLS_TERMINATOR: &str = "tls-terminator.js";
 /// sukima's own address in the host's subnet.
 const SUKIMA_ADDRESS: &str = "192.0.2.10/24";
 /// sukima's TCP endpoint in the host.
@@ -39,8 +56,20 @@ const PROXY_VARIABLES: [&str; 8] = [
     "NO_PROXY",
 ];
 
+/// What the origin serves the model API mock over.
+#[derive(Clone, Copy)]
+pub enum Origin {
+    /// Plain http on port 80.
+    Http,
+    /// https on port 443, with a certificate from a CA made for the run.
+    Https,
+}
+
 pub struct Topology {
     dir: PathBuf,
+    /// The certificate of the CA that issued the origin's, for an https
+    /// origin.
+    ca: Option<PathBuf>,
     /// Killed before the namespaces are deleted, so none keeps a namespace
     /// alive.
     children: Vec<Child>,
@@ -57,11 +86,18 @@ pub struct Node {
 
 impl Topology {
     /// Builds the namespaces, links and services, and waits until the host
-    /// reaches the origin by name. `fixtures` holds the replies of the origin's
-    /// model API mock; `dir`, which must exist, receives configs and logs.
-    pub fn build(prefix: &str, dir: PathBuf, fixtures: &Path) -> anyhow::Result<Self> {
+    /// reaches the origin by name over what `origin` says. `fixtures` holds
+    /// the replies of the origin's model API mock; `dir`, which must exist,
+    /// receives configs, certificates and logs.
+    pub fn build(
+        prefix: &str,
+        dir: PathBuf,
+        fixtures: &Path,
+        origin: Origin,
+    ) -> anyhow::Result<Self> {
         let mut topology = Self {
             dir,
+            ca: None,
             children: vec![],
             host: Node::create(format!("{prefix}-host"))?,
             gw: Node::create(format!("{prefix}-gw"))?,
@@ -105,12 +141,18 @@ impl Topology {
             "ip link set lo up && ip link set eth0 up && ip addr add 198.51.100.2/24 dev eth0 && \
              ip route add default via 198.51.100.1",
         )?;
+        // Behind the TLS terminator, the mock listens only on the origin's
+        // loopback, so no request reaches it over plaintext.
+        let mock_address = match origin {
+            Origin::Http => "198.51.100.2",
+            Origin::Https => "127.0.0.1",
+        };
         let fixtures = fixtures.to_str().context("fixtures path is not UTF-8")?;
         let mock = t.origin.spawn(
             &[
                 "llmock",
                 "--host",
-                "198.51.100.2",
+                mock_address,
                 "--port",
                 "80",
                 "--fixtures",
@@ -123,34 +165,101 @@ impl Topology {
         )?;
         t.children.push(mock);
 
-        wait("the origin to answer by name", || {
-            Ok(t.host
-                .sh("curl -sf -o /dev/null -m 1 http://example.com/health")?
-                .status
-                .success())
-        })?;
+        match origin {
+            Origin::Http => wait("the origin to answer by name over http", || {
+                Ok(t.host
+                    .sh("curl -sf -o /dev/null -m 1 http://example.com/health")?
+                    .status
+                    .success())
+            })?,
+            Origin::Https => t.serve_https()?,
+        }
         Ok(topology)
     }
 
-    /// Starts sukima in the host and waits until both its endpoints accept
+    /// Returns the certificate of the CA that issued the origin's, for an
+    /// https origin.
+    pub fn ca(&self) -> Option<&Path> {
+        self.ca.as_deref()
+    }
+
+    /// Serves the origin's mock over https on port 443 through a TLS
+    /// terminator, and waits until the host reaches it by name.
+    fn serve_https(&mut self) -> anyhow::Result<()> {
+        // Waiting for the mock first keeps the terminator's log free of
+        // refused connections.
+        wait("the mock to answer on the origin's loopback", || {
+            Ok(self
+                .origin
+                .sh("curl -sf -o /dev/null -m 1 http://127.0.0.1/health")?
+                .status
+                .success())
+        })?;
+        issue_origin_certificate(&self.dir)?;
+        fs::write(
+            self.dir.join(TLS_TERMINATOR),
+            include_str!("tls-terminator.js"),
+        )?;
+        let path = |name: &str| {
+            let path = self.dir.join(name);
+            path.to_str()
+                .map(str::to_owned)
+                .with_context(|| format!("{} is not UTF-8", path.display()))
+        };
+        let (script, cert, key) = (path(TLS_TERMINATOR)?, path(ORIGIN_CERT)?, path(ORIGIN_KEY)?);
+        let ca = path(ORIGIN_CA)?;
+        let terminator = self.origin.spawn(
+            &[
+                "node",
+                &script,
+                "198.51.100.2",
+                "443",
+                &cert,
+                &key,
+                "127.0.0.1",
+                "80",
+            ],
+            &self.dir.join("tls-terminator.log"),
+        )?;
+        self.children.push(terminator);
+
+        // The certificate may be wrong as well as the terminator late, so the
+        // last attempt's error, the first line of curl's, says which.
+        let mut error = String::new();
+        wait("the origin to answer by name over https", || {
+            let output = self.host.sh(&format!(
+                "curl -sSf -o /dev/null -m 1 --cacert {ca} https://example.com/health"
+            ))?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            error = stderr.lines().next().unwrap_or_default().to_owned();
+            Ok(output.status.success())
+        })
+        .map_err(|e| anyhow!("{e:#}: {error}"))?;
+        self.ca = Some(self.dir.join(ORIGIN_CA));
+        Ok(())
+    }
+
+    /// Starts sukima in the host, proxying to `upstream` and trusting the
+    /// origin's CA if it has one, and waits until both its endpoints accept
     /// requests.
-    pub fn start_sukima(&mut self, binary: &Path) -> anyhow::Result<()> {
+    pub fn start_sukima(&mut self, binary: &Path, upstream: &str) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
         let socket = self.dir.join(SUKIMA_SOCKET);
-        fs::write(
-            &config,
-            format!(
-                r#"interface = "eth0"
+        let mut text = format!(
+            r#"interface = "eth0"
 address = "{SUKIMA_ADDRESS}"
 gateway = "192.0.2.1"
 dns = ["192.0.2.1"]
 listen = "{SUKIMA_LISTEN}"
 socket = "{}"
-upstream = "http://example.com"
+upstream = "{upstream}"
 "#,
-                socket.display()
-            ),
-        )?;
+            socket.display()
+        );
+        if let Some(ca) = &self.ca {
+            text += &format!("\n[experiment]\nupstream-ca = \"{}\"\n", ca.display());
+        }
+        fs::write(&config, text)?;
         let log = self.dir.join(SUKIMA_LOG);
         let binary = binary.to_str().context("sukima path is not UTF-8")?;
         let config = config.to_str().context("config path is not UTF-8")?;
@@ -253,6 +362,33 @@ fn link(id: &str, (a, a_name): (&Node, &str), (b, b_name): (&Node, &str)) -> any
             .output()?;
         check(output, &format!("move {tmp} to {}:{name}", node.ns))?;
     }
+    Ok(())
+}
+
+/// Writes a CA's certificate and one it issued for example.com, with that
+/// one's key, into `dir`, shaped like those of a public CA and a web server.
+fn issue_origin_certificate(dir: &Path) -> anyhow::Result<()> {
+    let mut ca = CertificateParams::default();
+    ca.distinguished_name
+        .push(DnType::CommonName, "sukima-lab CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
+
+    let mut origin = CertificateParams::new(["example.com".to_owned()])?;
+    origin
+        .distinguished_name
+        .push(DnType::CommonName, "example.com");
+    origin.is_ca = IsCa::ExplicitNoCa;
+    origin.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    origin.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    origin.use_authority_key_identifier_extension = true;
+    let key = KeyPair::generate()?;
+    let cert = origin.signed_by(&key, &ca)?;
+
+    fs::write(dir.join(ORIGIN_CA), ca.pem())?;
+    fs::write(dir.join(ORIGIN_CERT), cert.pem())?;
+    fs::write(dir.join(ORIGIN_KEY), key.serialize_pem())?;
     Ok(())
 }
 
