@@ -3,7 +3,8 @@ interface = "eth0"
 # A dedicated IPv4 address distinct from the host's, with the subnet's prefix length.
 address = "192.0.2.10/24"
 # To share the host's address instead, set address to the host's IPv4/prefix and enable the
-# following inclusive range. Reserve the TCP and UDP ports before starting sukima (see README).
+# following inclusive range. The gateway must be within this prefix in shared mode.
+# Reserve the TCP and UDP ports before starting sukima (see README).
 # shared-ports = [50000, 50127]
 gateway = "192.0.2.1"
 # DNS servers sukima queries over its own stack, in turn. Without it, the host's non-loopback IPv4

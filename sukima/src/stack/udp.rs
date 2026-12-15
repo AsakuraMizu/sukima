@@ -78,6 +78,11 @@ impl UdpSocket {
         })
         .await;
         if result.is_ok() {
+            self.stack
+                .state
+                .borrow_mut()
+                .pending_udp
+                .insert(self.handle);
             self.stack.kick();
         }
         BufResult(result, buf)
@@ -104,6 +109,11 @@ impl UdpSocket {
             })
         })
         .await;
+        self.stack
+            .state
+            .borrow_mut()
+            .pending_udp
+            .remove(&self.handle);
         // SAFETY: the first `n` bytes were initialized above.
         unsafe { buf.set_len(n) };
         BufResult(Ok((n, from)), buf)
@@ -116,7 +126,9 @@ impl UdpSocket {
 
 impl Drop for UdpSocket {
     fn drop(&mut self) {
-        self.stack.state.borrow_mut().sockets.remove(self.handle);
+        let mut state = self.stack.state.borrow_mut();
+        state.pending_udp.remove(&self.handle);
+        state.sockets.remove(self.handle);
     }
 }
 

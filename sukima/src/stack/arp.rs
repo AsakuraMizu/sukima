@@ -1,6 +1,5 @@
-//! Shared IPv4 ARP. XDP leaves the original with the host. Feed its copy
-//! through smoltcp's normal Ethernet input so learning, aging and replies all
-//! use the stack's own neighbor cache, even when the host loses its address.
+//! Gateway refresh and shared IPv4 ARP. Feed mirrored frames through smoltcp's
+//! normal Ethernet input so both address modes use the same neighbor cache.
 
 use std::net::Ipv4Addr;
 
@@ -15,46 +14,51 @@ use smoltcp::{
     },
 };
 
-/// Refresh the configured next hop before a silent MAC change can stall a
-/// connection for the lifetime of a cached neighbor.
-const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+use crate::xsk::ARP_INTERVAL;
 
 pub(super) struct Arp {
-    pub(super) frames: RingBuf<MapData>,
-    next_probe: Instant,
+    /// Dedicated addresses receive their ARP directly through AF_XDP.
+    pub(super) frames: Option<RingBuf<MapData>>,
+    /// None requests one initial probe, even on an idle link.
+    next_probe: Option<Instant>,
 }
 
 impl Arp {
-    pub(super) fn new(frames: RingBuf<MapData>) -> Self {
+    pub(super) fn new(frames: Option<RingBuf<MapData>>) -> Self {
         Self {
             frames,
-            next_probe: Instant::ZERO,
+            next_probe: None,
         }
     }
 
     /// Discards events queued before a rebind. Even under continuous input
     /// don't drain more than could fit in the 64 KiB ring at once.
     pub(super) fn reset(&mut self) {
+        self.next_probe = None;
+        let Some(frames) = &mut self.frames else {
+            return;
+        };
         for _ in 0..(64 * 1024 / 42) {
-            if self.frames.next().is_none() {
+            if frames.next().is_none() {
                 break;
             }
         }
-        self.next_probe = Instant::ZERO;
     }
 
-    /// Processes a bounded batch before IP egress and returns the delay to
-    /// the next probe. The ring fd remains readable if more frames are ready.
-    pub(super) fn poll(
+    /// Processes a bounded batch before IP egress. The ring fd remains
+    /// readable if more frames are ready.
+    pub(super) fn receive(
         &mut self,
         now: Instant,
         iface: &mut Interface,
         device: &mut impl Device,
         sockets: &mut SocketSet<'_>,
-        gateway: Ipv4Addr,
-    ) -> Duration {
+    ) {
+        let Some(frames) = &mut self.frames else {
+            return;
+        };
         for _ in 0..32 {
-            let Some(frame) = self.frames.next() else {
+            let Some(frame) = frames.next() else {
                 break;
             };
             let mut input = Input {
@@ -63,13 +67,24 @@ impl Arp {
             };
             iface.poll_ingress_single(now, &mut input, sockets);
         }
-        if now >= self.next_probe {
-            self.next_probe = now + PROBE_INTERVAL;
+    }
+
+    /// Probes on attachment and during active work, never just for TIME_WAIT.
+    pub(super) fn refresh(
+        &mut self,
+        now: Instant,
+        iface: &Interface,
+        device: &mut impl Device,
+        gateway: Ipv4Addr,
+        active: bool,
+    ) -> Option<Duration> {
+        if self.next_probe.is_none_or(|next| active && now >= next) {
+            self.next_probe = Some(now + ARP_INTERVAL);
             if let Some(tx) = device.transmit(now) {
                 probe(iface, tx, gateway);
             }
         }
-        self.next_probe - now
+        self.next_probe.filter(|_| active).map(|next| next - now)
     }
 }
 
@@ -144,6 +159,50 @@ mod tests {
     fn pop(device: &mut Loopback) -> EthernetFrame<Vec<u8>> {
         let (rx, _) = device.receive(Instant::ZERO).expect("expected a frame");
         EthernetFrame::new_checked(rx.consume(<[u8]>::to_vec)).unwrap()
+    }
+
+    #[compio::test]
+    async fn probes_once_on_bind_then_only_for_live_requests() {
+        let stack = Stack::detached(50000..=50000);
+        let mut device = Loopback::new(Medium::Ethernet);
+        let mut arp = Arp::new(None);
+        let gateway = stack.state.borrow().gateway;
+        let refresh = |arp: &mut Arp, device: &mut Loopback, secs| {
+            let state = stack.state.borrow();
+            arp.refresh(
+                Instant::from_secs(secs),
+                &state.iface,
+                device,
+                gateway,
+                crate::stack::has_work(&state.sockets, &state.pending_udp),
+            )
+        };
+        assert_eq!(refresh(&mut arp, &mut device, 0), None);
+        assert_eq!(pop(&mut device).ethertype(), EthernetProtocol::Arp);
+        assert_eq!(refresh(&mut arp, &mut device, 60), None);
+        assert!(device.receive(Instant::ZERO).is_none());
+
+        let query = stack.bind_udp().unwrap();
+        assert_eq!(refresh(&mut arp, &mut device, 61), None);
+        assert!(device.receive(Instant::ZERO).is_none());
+        query
+            .send_to(b"query", "192.0.2.1:53".parse().unwrap())
+            .await
+            .0
+            .unwrap();
+        assert_eq!(refresh(&mut arp, &mut device, 61), Some(ARP_INTERVAL));
+        assert_eq!(pop(&mut device).ethertype(), EthernetProtocol::Arp);
+        assert_eq!(refresh(&mut arp, &mut device, 61), Some(ARP_INTERVAL));
+        assert!(device.receive(Instant::ZERO).is_none());
+        assert_eq!(refresh(&mut arp, &mut device, 62), Some(ARP_INTERVAL));
+        assert_eq!(pop(&mut device).ethertype(), EthernetProtocol::Arp);
+        drop(query);
+        assert_eq!(refresh(&mut arp, &mut device, 63), None);
+        assert!(device.receive(Instant::ZERO).is_none());
+
+        arp.reset();
+        assert_eq!(refresh(&mut arp, &mut device, 63), None);
+        assert_eq!(pop(&mut device).ethertype(), EthernetProtocol::Arp);
     }
 
     #[compio::test]

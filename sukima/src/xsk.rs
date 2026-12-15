@@ -1,13 +1,15 @@
 //! AF_XDP sockets on every receive queue of an interface, exposed to smoltcp as
 //! one Ethernet device.
 
-use std::{ffi::CString, io, mem, num::NonZeroU32, os::fd::BorrowedFd, ptr::NonNull};
+use std::{
+    ffi::CString, io, mem, net::Ipv4Addr, num::NonZeroU32, os::fd::BorrowedFd, ptr::NonNull,
+};
 
 use memmap2::MmapMut;
 use smoltcp::{
     phy::{self, Checksum, DeviceCapabilities, Medium},
-    time::Instant,
-    wire::EthernetAddress,
+    time::{Duration, Instant},
+    wire::{ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol},
 };
 use tracing::warn;
 use xdpilone::{
@@ -36,6 +38,9 @@ const MTU: usize = 1280 + 14;
 const XDP_USE_SG: u16 = 1 << 4;
 /// Descriptor option: the packet continues in the next descriptor.
 const XDP_PKT_CONTD: u32 = 1;
+/// Minimum spacing of repeated requests for the same neighbor, matching
+/// smoltcp's discovery interval.
+pub const ARP_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Device {
     mac: EthernetAddress,
@@ -77,6 +82,7 @@ impl Device {
                     tx = Some(Tx {
                         ring,
                         completion,
+                        last_request: None,
                         base: queue.base,
                         free: (RING..2 * RING)
                             .map(|i| u64::from(i * FRAME_SIZE))
@@ -98,6 +104,12 @@ impl Device {
 
     pub fn mac(&self) -> EthernetAddress {
         self.mac
+    }
+
+    /// A request from the old address cannot replace one from the new MAC.
+    pub fn set_mac(&mut self, mac: EthernetAddress) {
+        self.mac = mac;
+        self.tx.last_request = None;
     }
 
     /// Returns the socket of each receive queue, for the XSKMAP and for
@@ -134,7 +146,7 @@ impl phy::Device for Device {
     type RxToken<'a> = RxToken<'a>;
     type TxToken<'a> = TxToken<'a>;
 
-    fn receive(&mut self, _: Instant) -> Option<(RxToken<'_>, TxToken<'_>)> {
+    fn receive(&mut self, now: Instant) -> Option<(RxToken<'_>, TxToken<'_>)> {
         self.tx.reap();
         let n = self.queues.len();
         let (i, frame) = (0..n)
@@ -160,12 +172,12 @@ impl phy::Device for Device {
             }
             RxToken(Rx::Packet(&self.packet))
         };
-        Some((rx, TxToken(&mut self.tx)))
+        Some((rx, TxToken(&mut self.tx, now)))
     }
 
-    fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
+    fn transmit(&mut self, now: Instant) -> Option<TxToken<'_>> {
         self.tx.reap();
-        Some(TxToken(&mut self.tx))
+        Some(TxToken(&mut self.tx, now))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -265,11 +277,11 @@ impl Drop for RxToken<'_> {
     }
 }
 
-pub struct TxToken<'a>(&'a mut Tx);
+pub struct TxToken<'a>(&'a mut Tx, Instant);
 
 impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let tx = self.0;
+        let TxToken(tx, now) = self;
         // Every TX frame still queued means sendto() has been failing, as
         // while the link is down. Retrying it may free some; if not, the frame
         // is lost like one dropped on the wire, and smoltcp's retransmit timers
@@ -287,6 +299,17 @@ impl phy::TxToken for TxToken<'_> {
         let frame =
             unsafe { std::slice::from_raw_parts_mut(tx.base.as_ptr().add(addr as usize), len) };
         let result = f(frame);
+        // Both smoltcp's cold-cache discovery and gateway refresh use this
+        // queue. Coalesce even when the two run in consecutive polls.
+        let request = arp_request(frame);
+        if let Some(target) = request
+            && let Some((last, sent)) = tx.last_request
+            && last == target
+            && now < sent + ARP_INTERVAL
+        {
+            tx.free.push(addr);
+            return result;
+        }
         let mut writer = tx.ring.transmit(1);
         let is_queued = writer.insert_once(XdpDesc {
             addr,
@@ -300,11 +323,35 @@ impl phy::TxToken for TxToken<'_> {
             // how far it has read only once per batch of descriptors it sends,
             // so the ring can look full right after a stall. The frame is lost.
             tx.free.push(addr);
+        } else if let Some(target) = request {
+            tx.last_request = Some((target, now));
         }
         // Copy mode transmits only from within sendto().
         tx.ring.wake();
         result
     }
+}
+
+/// Both senders emit Ethernet/IPv4 ARP without padding. Skip other sizes
+/// before parsing so the TCP data path only needs a length check.
+fn arp_request(bytes: &[u8]) -> Option<Ipv4Addr> {
+    if bytes.len() != 42 {
+        return None;
+    }
+    let frame = EthernetFrame::new_unchecked(bytes);
+    if frame.ethertype() != EthernetProtocol::Arp {
+        return None;
+    }
+    let packet = ArpPacket::new_checked(frame.payload()).ok()?;
+    let ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Request,
+        target_protocol_addr,
+        ..
+    } = ArpRepr::parse(&packet).ok()?
+    else {
+        return None;
+    };
+    Some(target_protocol_addr)
 }
 
 struct Queue {
@@ -429,6 +476,7 @@ impl Queue {
 struct Tx {
     ring: RingTx,
     completion: CompletionQueue,
+    last_request: Option<(Ipv4Addr, Instant)>,
     /// Start of queue 0's frames, which the device keeps alongside.
     base: NonNull<u8>,
     /// Umem offsets of frames neither in the TX ring nor awaiting completion.

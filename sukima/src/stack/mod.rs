@@ -86,6 +86,7 @@ impl Stack {
                 attach_error: None,
                 detached,
                 sockets: SocketSet::new(vec![]),
+                pending_udp: HashSet::new(),
                 closing: vec![],
                 next_tcp_port: random_port(ports),
                 shared_ports: config.shared_ports.clone(),
@@ -197,17 +198,12 @@ impl Stack {
         let probe_delay = if let Some(link) = &mut state.link
             && let Some(device) = &mut link.device
         {
-            let delay = link.arp.as_mut().map(|arp| {
-                arp.poll(
-                    now,
-                    &mut state.iface,
-                    device,
-                    &mut state.sockets,
-                    state.gateway,
-                )
-            });
+            link.arp
+                .receive(now, &mut state.iface, device, &mut state.sockets);
             state.iface.poll(now, device, &mut state.sockets);
-            delay
+            let active = has_work(&state.sockets, &state.pending_udp);
+            link.arp
+                .refresh(now, &state.iface, device, state.gateway, active)
         } else {
             state
                 .iface
@@ -262,6 +258,9 @@ struct State {
     /// Device the stack runs on while there is no link.
     detached: Detached,
     sockets: SocketSet<'static>,
+    /// Outstanding requests, including those sent to a stale next-hop MAC
+    /// and no longer visible in smoltcp's UDP send queue.
+    pending_udp: HashSet<SocketHandle>,
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_tcp_port: u16,
@@ -289,6 +288,14 @@ impl State {
             .chain(*self.ports().start()..first)
             .find(|port| !used.contains(port))
     }
+}
+
+fn has_work(sockets: &SocketSet<'_>, pending_udp: &HashSet<SocketHandle>) -> bool {
+    !pending_udp.is_empty()
+        || sockets.iter().any(|(_, socket)| match socket {
+            Socket::Tcp(tcp) => tcp.is_active(),
+            Socket::Udp(udp) => udp.send_queue() != 0,
+        })
 }
 
 /// Picks a starting port in the inclusive range.

@@ -204,7 +204,9 @@ impl Drop for Socket {
     fn drop(&mut self) {
         self.with(|socket| {
             socket.close();
-            socket.set_timeout(Some(CLOSE_TIMEOUT));
+            if socket.is_open() {
+                socket.set_timeout(Some(CLOSE_TIMEOUT));
+            }
         });
         self.stack.state.borrow_mut().closing.push(self.handle);
         self.stack.kick();
@@ -220,9 +222,13 @@ pub(super) fn reap(state: &mut State) {
             state.sockets.remove(handle);
             return false;
         }
-        // Keep the tuple reserved until smoltcp's TIME_WAIT timer expires,
-        // even if the application dropped the stream with unread data.
-        if socket.state() != tcp::State::TimeWait && socket.recv_queue() > 0 {
+        if socket.state() == tcp::State::TimeWait {
+            // A retransmitted FIN restarts TIME_WAIT, not the generic FIN
+            // timeout. Only smoltcp's TIME_WAIT timer may retire this tuple.
+            if socket.timeout().is_some() {
+                socket.set_timeout(None);
+            }
+        } else if socket.recv_queue() > 0 {
             // The reset goes out on the next poll, and the socket is removed
             // after it.
             socket.abort();
@@ -237,7 +243,7 @@ mod tests {
 
     use futures_util::FutureExt as _;
     use smoltcp::{
-        phy::{Loopback, Medium},
+        phy::{Device as _, Loopback, Medium, RxToken as _, TxToken as _},
         time::Instant,
     };
 
@@ -287,6 +293,12 @@ mod tests {
 
     #[test]
     fn active_close_holds_the_port_until_time_wait_expires() {
+        for drop_before_fin in [true, false] {
+            check_active_close(drop_before_fin);
+        }
+    }
+
+    fn check_active_close(drop_before_fin: bool) {
         let stack = Stack::detached(50000..=50000);
         let addr = SocketAddrV4::new(stack.state.borrow().address, 443);
         let buffer = || tcp::SocketBuffer::new(vec![0; 1024]);
@@ -297,39 +309,78 @@ mod tests {
         // Drive a real handshake and FIN exchange entirely in memory.
         let mut device = Loopback::new(Medium::Ethernet);
         let mut now = Instant::ZERO;
-        let mut drive_until = |expected| {
+        let drive_until = |expected, now: &mut Instant, device: &mut Loopback| {
             let state = &mut *stack.state.borrow_mut();
-            let deadline = now + Duration::from_secs(3);
+            let deadline = *now + Duration::from_secs(3);
             while state.sockets.get::<tcp::Socket>(peer).state() != expected {
-                assert!(now < deadline, "peer did not reach {expected}");
-                state.iface.poll(now, &mut device, &mut state.sockets);
+                assert!(*now < deadline, "peer did not reach {expected}");
+                state.iface.poll(*now, device, &mut state.sockets);
                 reap(state);
-                now += Duration::from_millis(50);
+                *now += Duration::from_millis(50);
             }
         };
         let mut connect = pin!(stack.connect(addr));
         assert!(connect.as_mut().now_or_never().is_none());
-        drive_until(tcp::State::Established);
-        let stream = connect.now_or_never().unwrap().unwrap();
+        drive_until(tcp::State::Established, &mut now, &mut device);
+        let mut stream = connect.now_or_never().unwrap().unwrap();
         let client = stream.0.handle;
+        {
+            let state = stack.state.borrow();
+            assert!(crate::stack::has_work(&state.sockets, &state.pending_udp));
+        }
         assert_exhausted(&stack, addr);
+        let stream = if drop_before_fin {
+            drop(stream);
+            None
+        } else {
+            stream.shutdown().now_or_never().unwrap().unwrap();
+            Some(stream)
+        };
+        drive_until(tcp::State::CloseWait, &mut now, &mut device);
+        // Save the peer's FIN so we can replay it after the handshake.
+        let fin = {
+            let state = &mut *stack.state.borrow_mut();
+            state.sockets.get_mut::<tcp::Socket>(peer).close();
+            state.iface.poll(now, &mut device, &mut state.sockets);
+            let (rx, tx) = device.receive(now).unwrap();
+            let fin = rx.consume(<[u8]>::to_vec);
+            tx.consume(fin.len(), |bytes| bytes.copy_from_slice(&fin));
+            fin
+        };
+        drive_until(tcp::State::Closed, &mut now, &mut device);
         drop(stream);
-        drive_until(tcp::State::CloseWait);
-        stack
-            .state
-            .borrow_mut()
-            .sockets
-            .get_mut::<tcp::Socket>(peer)
-            .close();
-        drive_until(tcp::State::Closed);
         assert_exhausted(&stack, addr);
 
         {
             let state = &mut *stack.state.borrow_mut();
-            assert_eq!(
-                state.sockets.get::<tcp::Socket>(client).state(),
-                tcp::State::TimeWait
-            );
+            let socket = state.sockets.get::<tcp::Socket>(client);
+            assert_eq!(socket.state(), tcp::State::TimeWait);
+            assert_eq!(socket.timeout(), None);
+            assert!(!crate::stack::has_work(&state.sockets, &state.pending_udp));
+            // Extend TIME_WAIT beyond the 30 s FIN timeout. Discard the ACKs
+            // instead of looping them back to the already closed peer.
+            for _ in 0..4 {
+                now += Duration::from_secs(8);
+                device
+                    .transmit(now)
+                    .unwrap()
+                    .consume(fin.len(), |bytes| bytes.copy_from_slice(&fin));
+                state
+                    .iface
+                    .poll_ingress_single(now, &mut device, &mut state.sockets);
+                state
+                    .iface
+                    .poll_egress(now, &mut device, &mut state.sockets);
+                assert_eq!(
+                    state.sockets.get::<tcp::Socket>(client).state(),
+                    tcp::State::TimeWait
+                );
+                while device.receive(now).is_some() {}
+            }
+        }
+        assert_exhausted(&stack, addr);
+        {
+            let state = &mut *stack.state.borrow_mut();
             let expiry = state.iface.poll_at(now, &state.sockets).unwrap();
             assert!(expiry > now);
             state.iface.poll(expiry, &mut device, &mut state.sockets);

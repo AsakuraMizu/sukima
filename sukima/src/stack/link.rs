@@ -6,7 +6,7 @@ use std::{
     io,
     net::Ipv4Addr,
     ops::RangeInclusive,
-    os::fd::{AsFd as _, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 use anyhow::Context as _;
@@ -34,7 +34,7 @@ pub(super) struct Link {
     /// Absent between closing the old queues and binding their replacements.
     pub(super) device: Option<Device>,
     program: xdp::Program,
-    pub(super) arp: Option<Arp>,
+    pub(super) arp: Arp,
     pub(super) ifindex: u32,
 }
 
@@ -46,15 +46,15 @@ impl Link {
         shared_ports: Option<&RangeInclusive<u16>>,
     ) -> anyhow::Result<Self> {
         let mut program = xdp::Program::attach(ifindex, address, shared_ports)?;
-        let arp = if shared_ports.is_some() {
-            Some(Arp::new(program.take_arp()?))
+        let frames = if shared_ports.is_some() {
+            Some(program.take_arp()?)
         } else {
             None
         };
         Ok(Self {
             device: None,
             program,
-            arp,
+            arp: Arp::new(frames),
             ifindex,
         })
     }
@@ -65,7 +65,7 @@ impl Link {
             device
                 .sockets()
                 .map(|(_, fd)| fd)
-                .chain(self.arp.iter().map(|arp| arp.frames.as_fd()))
+                .chain(self.arp.frames.iter().map(AsFd::as_fd))
         })
     }
 
@@ -81,9 +81,7 @@ impl Link {
         for (queue, fd) in device.sockets() {
             self.program.register(queue, fd)?;
         }
-        if let Some(arp) = &mut self.arp {
-            arp.reset();
-        }
+        self.arp.reset();
         let mac = device.mac();
         let queues = device.sockets().len();
         info!("{address} on {interface} ({mac}, {queues} queues)");
@@ -148,7 +146,7 @@ impl State {
                 self.shared_ports.as_ref(),
             )?),
         };
-        if let Some(device) = &link.device {
+        if let Some(device) = &mut link.device {
             if xsk::count_queues(interface)? as usize != device.sockets().len() {
                 // The kernel may release queue bindings asynchronously. Keep
                 // XDP attached throughout the wait and any failed retries.
@@ -159,11 +157,10 @@ impl State {
             let mac = xsk::read_mac(interface)?;
             if self.iface.hardware_addr() != mac.into() {
                 info!("{interface} changed its address to {mac}");
+                device.set_mac(mac);
                 self.iface.set_hardware_addr(mac.into());
-                if let Some(arp) = &mut link.arp {
-                    arp.reset();
-                    self.iface.update_ip_addrs(|_| {});
-                }
+                link.arp.reset();
+                self.iface.update_ip_addrs(|_| {});
             }
             return Ok(());
         }

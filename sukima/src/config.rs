@@ -54,7 +54,7 @@ impl Config {
     /// Validates `file`, taking the DNS servers it omits from the first of
     /// `resolv_confs` that names any.
     fn validate(file: File, resolv_confs: &[&Path]) -> anyhow::Result<Self> {
-        let address = file
+        let address: Ipv4Cidr = file
             .address
             .parse()
             .map_err(|()| anyhow::anyhow!("address: expected a.b.c.d/len, got {}", file.address))?;
@@ -65,6 +65,13 @@ impl Config {
             }
             None => None,
         };
+        // smoltcp ignores ARP replies from outside its configured prefix.
+        if shared_ports.is_some() && !address.contains_addr(&file.gateway) {
+            bail!(
+                "gateway {} must be inside address prefix {address} when sharing IPv4",
+                file.gateway
+            );
+        }
         if file.listen.is_none() && file.socket.is_none() {
             bail!("listen, socket or both must be given");
         }
@@ -436,6 +443,19 @@ options edns0 trust-ad
             let config = parse_example(&format!("shared-ports = [{first}, {last}]")).unwrap();
             assert_eq!(config.shared_ports, Some(first..=last));
         }
+    }
+
+    #[test]
+    fn shared_gateway_must_be_inside_the_configured_prefix() {
+        for address in ["192.0.2.10/32", "192.0.2.10/29", "198.51.100.2/24"] {
+            let mut config = file("shared-ports = [50000, 50127]\ndns = []");
+            config.address = address.into();
+            let error = Config::validate(config, &[]).unwrap_err();
+            assert!(error.to_string().contains("gateway"), "{address}: {error}");
+        }
+        let mut config = file("shared-ports = [50000, 50127]\ndns = []");
+        config.address = "192.0.2.10/28".into();
+        Config::validate(config, &[]).unwrap();
     }
 
     #[test]
