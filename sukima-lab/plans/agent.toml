@@ -1,0 +1,11 @@
+# The agent reports the failed host probe to get the repair command.
+[[scenarios]]
+name = "agent-reverse-tcp"
+agent = "claude-code"
+probe = "http://{listen}"
+timeout_secs = 20
+
+[[cases]]
+name = "default-route-deleted"
+apply = "ip route del default"
+repair = "ip route add default via 192.0.2.1"

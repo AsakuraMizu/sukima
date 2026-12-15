@@ -17,7 +17,10 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology};
+use crate::{
+    agent::Agent,
+    topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology},
+};
 
 /// The origin when a scenario names none.
 const DEFAULT_UPSTREAM: &str = "http://example.com";
@@ -66,10 +69,17 @@ impl Plan {
                 .check()
                 .with_context(|| format!("scenario {}", scenario.name))?;
         }
-        if !self.scenarios.iter().any(|s| s.is_default) {
-            bail!("no scenario is a default");
+        if self.scenarios.is_empty() {
+            bail!("plan has no scenarios");
         }
+        let has_agent = self.scenarios.iter().any(|s| s.agent.is_some());
         for case in &self.cases {
+            if has_agent && case.repair.is_none() {
+                bail!("case {}: agent recovery requires repair", case.name);
+            }
+            if case.repair.is_some() && (case.apply.is_none() || case.gw.is_some() || case.warmup) {
+                bail!("case {}: repair requires apply alone", case.name);
+            }
             let known = case.known.as_ref().and_then(|k| k.scenarios.as_deref());
             let direct_reachable = match &case.direct_reachable {
                 DirectReachable::Everywhere(_) => None,
@@ -117,7 +127,7 @@ pub struct Scenario {
     /// Share the host's IPv4 address and reserve a port range for sukima.
     #[serde(default)]
     pub shared: bool,
-    /// Whether the lab runs in this scenario when given none.
+    /// Whether this is a default scenario of the plan.
     #[serde(default, rename = "default")]
     is_default: bool,
     /// The origin as sukima's `upstream`, [`DEFAULT_UPSTREAM`] if none, whose
@@ -128,7 +138,7 @@ pub struct Scenario {
     /// sukima's forwarded port and directly on the host's address.
     #[serde(default)]
     pub inbound: bool,
-    /// curl arguments that send the request through sukima. `{listen}` and
+    /// curl arguments or the agent's model API base URL. `{listen}` and
     /// `{socket}` stand for sukima's TCP and unix socket endpoints,
     /// `{forward}` for its forwarded endpoint.
     pub probe: String,
@@ -145,6 +155,8 @@ pub struct Scenario {
     pub comparison: bool,
     #[serde(default)]
     pub in_flight: bool,
+    /// Client that runs the recovery conversation instead of a curl probe.
+    pub agent: Option<Agent>,
 }
 
 /// One endpoint for the origin server, its certificate and both request paths.
@@ -161,7 +173,7 @@ fn one() -> NonZeroUsize {
 
 impl Scenario {
     fn check(&self) -> anyhow::Result<()> {
-        if matches!(self.name.as_str(), "all" | "comparison") {
+        if matches!(self.name.as_str(), "all" | "comparison" | "agent") {
             bail!("name reserved for a scenario group");
         }
         if self.in_flight && self.inbound {
@@ -187,7 +199,20 @@ impl Scenario {
             bail!("comparison cannot be combined with in_flight");
         }
         // Catch invalid placeholders before creating any nodes.
-        RunConfig::new(self, "c0", Path::new("."))?;
+        let config = RunConfig::new(self, "c0", Path::new("."))?;
+        if self.agent.is_some() {
+            if self.inbound
+                || self.in_flight
+                || self.comparison
+                || self.concurrency.get() != 1
+                || config.upstream.tls
+            {
+                bail!("agent requires an outbound HTTP scenario with a single client");
+            }
+            if self.probe != "http://{listen}" {
+                bail!("agent requires the reverse proxy base URL http://{{listen}}");
+            }
+        }
         Ok(())
     }
 
@@ -196,6 +221,7 @@ impl Scenario {
         match name {
             "all" => !self.comparison,
             "comparison" => self.comparison,
+            "agent" => self.agent.is_some(),
             _ => self.name == name,
         }
     }
@@ -237,8 +263,10 @@ impl Scenario {
 #[serde(deny_unknown_fields)]
 pub struct Case {
     pub name: String,
-    /// Shell script run on the host after sukima starts.
+    /// Host script run by the lab or by the agent on its first turn.
     pub apply: Option<String>,
+    /// Command the mock gives the agent after it reports the fault.
+    pub repair: Option<String>,
     /// Shell script run on the gateway after any host script.
     gw: Option<String>,
     /// Warm the channel and keep its DNS and neighbor caches across the fault.
@@ -312,6 +340,12 @@ impl Case {
     ) -> anyhow::Result<Paths<Probe>> {
         let dir = env.dir(prefix);
         fs::create_dir_all(&dir)?;
+        let timeout = env.timeout.unwrap_or_else(|| {
+            Duration::from_secs(scenario.timeout_secs.map_or(3, NonZeroU64::get))
+        });
+        if let Some(agent) = scenario.agent {
+            return agent.run(self, scenario, prefix, env, timeout);
+        }
         let fixtures = dir.join("fixtures.json");
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
@@ -322,9 +356,6 @@ impl Case {
             .ca()
             .map(|ca| format!(" --cacert {}", shell_path(ca)))
             .unwrap_or_default();
-        let timeout = env.timeout.unwrap_or_else(|| {
-            Duration::from_secs(scenario.timeout_secs.map_or(3, NonZeroU64::get))
-        });
         let command = format!(
             "curl -sSf{cacert} -H 'content-type: application/json' -H 'anthropic-version: \
              2023-06-01' --data-binary @{}",

@@ -12,3 +12,5 @@ RUN curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.26.0 PNPM_NO
     && pnpm runtime set node 26.14.0 -g
 # The origin's model API mock.
 RUN pnpm add -g @copilotkit/aimock@1.49.1
+# The opt-in recovery scenario runs Claude Code against the local mock.
+RUN pnpm add -g @anthropic-ai/claude-code@2.1.2

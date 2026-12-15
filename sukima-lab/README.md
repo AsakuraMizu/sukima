@@ -4,7 +4,7 @@ The lab runs plans. Each plan in [plans/](plans/) runs each selected case in eac
 
 [matrix.toml](plans/matrix.toml) crosses the general faults with every entry point. The other plans pair targeted cases with the scenarios they apply to, such as DNS failover or a client cut off in flight.
 
-By default, [run.sh](run.sh) runs every plan. Pass plan files to run only those. For example, from the repository root after `cargo build`:
+By default, [run.sh](run.sh) runs the default scenarios in every plan. Pass plan files to run only those. For example, from the repository root after `cargo build`:
 
 ```sh
 ./sukima-lab/run.sh sukima-lab/plans/dns.toml
@@ -12,8 +12,8 @@ By default, [run.sh](run.sh) runs every plan. Pass plan files to run only those.
 
 ## Scenarios
 
-Give each `[[scenarios]]` entry a `name` that is unique in its plan and a `probe`. Set `default = true` on at least one scenario per plan.
-Two names are reserved for groups. `--scenario all` selects all non-comparison scenarios and `--scenario comparison` selects all comparisons. A selection applies to every plan, and each name must match a scenario in at least one.
+Give each `[[scenarios]]` entry a `name` that is unique in its plan and a `probe`. Plans without default scenarios require `--scenario`.
+Three names are reserved for groups. `all` selects all non-comparison scenarios (including agents), `comparison` selects comparisons and `agent` selects agent sessions. A selection applies to every plan, and each name must match a scenario in at least one.
 
 | Field | Default | Purpose |
 | --- | --- | --- |
@@ -25,11 +25,12 @@ Two names are reserved for groups. `--scenario all` selects all non-comparison s
 | `prepare` | None | Shell script to run on the host before sukima starts. |
 | `config` | No overrides | [Override top-level keys](#configuration-overrides) in the generated `sukima.toml`. |
 | `dnsmasq` | Origin address record | Gateway dnsmasq arguments that replace the default record, e.g. for CNAMEs or a short TTL. |
-| `probe` | Required | curl arguments for the request through sukima. The lab supplies the body and checks the streamed reply. |
+| `probe` | Required | curl arguments for the request through sukima, or the model API base URL for an agent. |
 | `concurrency` | `1` | Number of simultaneous requests per path. All must complete. |
-| `timeout_secs` | `3` | Timeout per request in seconds (at least 1). `--timeout` takes precedence. |
+| `timeout_secs` | `3` | Timeout per request or agent session in seconds (at least 1). `--timeout` takes precedence. |
 | `comparison` | `false` | Check the channel before the fault and measure reachability afterwards. Restart sukima after the check to clear its DNS cache unless the case sets `warmup = true`. |
 | `in_flight` | `false` | Apply the fault after the first SSE delta and check both the ongoing reply and a new request. Requires `inbound` and `comparison` to be off. |
+| `agent` | None | Set to `"claude-code"` to run one [agent session](#agent-recovery) per path. Use an outbound HTTP scenario with `probe = "http://{listen}"` and both `comparison` and `in_flight` off. |
 
 ### Configuration overrides
 
@@ -57,7 +58,8 @@ Each `[[cases]]` entry runs in a fresh topology. A case with neither `apply` nor
 | --- | --- | --- |
 | `name` | Required | Case name matched by `--filter`. |
 | `warmup` | `false` | Send a request before the fault and retain the channel's caches. An in-flight request already warms the channel. |
-| `apply` | None | Shell script to run on the host after sukima starts. `$SUKIMA_PID` identifies its process. |
+| `apply` | None | Shell script to run on the host after sukima starts (`$SUKIMA_PID`), or on the agent's first turn. |
+| `repair` | Required for agents | Command to restore connectivity after `apply`. Requires `apply` without `gw` or `warmup`. |
 | `gw` | None | Shell script to run on the gateway after `apply`. |
 | `direct_reachable` | `false` | Expect direct access to survive the fault in all scenarios (`true`) or only in the named ones (`{ scenarios = ["forward-tcp"] }`). |
 | `known` | None | Expect a channel failure, which in an `in_flight` scenario may be the reply in flight alone. Give a `reason` and optionally a list of `scenarios` to limit where it applies. |
@@ -66,9 +68,19 @@ Each `[[cases]]` entry runs in a fresh topology. A case with neither `apply` nor
 
 The host uses `eth0` at `192.0.2.2/24` with gateway `192.0.2.1`. Inbound probes reach the local service directly at `192.0.2.2:8080` or through sukima at `192.0.2.10:2222` (`192.0.2.2:50127` in shared mode).
 
+## Agent recovery
+
+Run `./sukima-lab/run.sh --scenario agent` to test agent recovery. The lab skips [agent.toml](plans/agent.toml) by default.
+
+The lab runs the same conversation twice against a local aimock using a dummy API key, once directly and once through sukima. Each session has its own host, home and working directory. Only model API requests go through sukima, so commands run by the agent still see the host's network failure.
+
+The `agent-reverse-tcp` scenario selects Claude Code with `agent = "claude-code"`. After the agent deletes the default route, the direct session loses contact with aimock. Through sukima, the agent reports the curl error, receives the repair command and reports a successful probe.
+
+The lab checks the conversation in aimock's journal and independently verifies connectivity from the host. Each run's `direct/` and `sukima/` directories contain `journal.json` and the client trace (`agent.jsonl`).
+
 ## Results
 
-`plan` shows the plan of each run when several run. `direct` and `channel` show whether a new request completed directly and through sukima, respectively. For `in_flight` scenarios, `in-flight` shows whether the original reply reached `message_stop`.
+`plan` shows the plan of each run when several run. `direct` and `channel` show whether a new request or agent session completed directly and through sukima, respectively. For `in_flight` scenarios, `in-flight` shows whether the original reply reached `message_stop`.
 
 | Verdict | Meaning | Expected |
 | --- | --- | --- |

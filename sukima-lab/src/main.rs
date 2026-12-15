@@ -3,6 +3,7 @@
 //! namespaces. Meant to run as root inside a disposable container (see
 //! run.sh).
 
+mod agent;
 mod case;
 mod stream;
 mod topology;
@@ -31,9 +32,9 @@ struct Args {
     /// Plan files with scenarios and cases. Omit for every plan in
     /// `sukima-lab/plans`.
     plans: Vec<PathBuf>,
-    /// Select a scenario by name, `all` for non-comparison scenarios, or
-    /// `comparison` for comparisons, in each plan. Repeat to combine. Omit
-    /// for each plan's defaults.
+    /// Select a scenario by name or group: `all` (non-comparison scenarios),
+    /// `comparison`, or `agent`. Repeat to combine. Omit for each plan's
+    /// defaults.
     #[arg(long)]
     scenario: Vec<String>,
     /// Only run cases whose name contains this.
@@ -42,7 +43,7 @@ struct Args {
     /// Runs at once.
     #[arg(short, long, default_value_t = 16)]
     jobs: usize,
-    /// Per-request timeout in seconds (at least 1).
+    /// Timeout per request or agent session in seconds (at least 1).
     #[arg(long = "timeout")]
     timeout_secs: Option<NonZeroU64>,
 }
@@ -70,7 +71,8 @@ fn main() -> anyhow::Result<ExitCode> {
         jobs,
         timeout_secs,
     } = Args::parse();
-    if paths.is_empty() {
+    let discover = paths.is_empty();
+    if discover {
         for entry in fs::read_dir(PLANS).with_context(|| format!("read {PLANS}"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "toml") {
@@ -95,6 +97,9 @@ fn main() -> anyhow::Result<ExitCode> {
     let mut summary = Vec::new();
     for plan in &plans {
         let scenarios = plan.select(&names);
+        if !discover && names.is_empty() && scenarios.is_empty() {
+            bail!("{} has no default scenarios, use --scenario", plan.name);
+        }
         let cases: Vec<&Case> = plan
             .cases
             .iter()
