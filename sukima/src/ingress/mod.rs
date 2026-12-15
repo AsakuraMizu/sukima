@@ -19,10 +19,7 @@ use std::{
 use anyhow::Context as _;
 use compio::{
     buf::{BufResult, IoBuf, IoBufMut},
-    io::{
-        AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
-        util::{Splittable, copy},
-    },
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, util::Splittable},
     net::{TcpListener, UnixListener},
     runtime, time,
 };
@@ -30,7 +27,7 @@ use futures_util::future;
 use tracing::{debug, info, warn};
 
 pub use self::reverse::Upstream;
-use crate::network::{Network, Stream};
+use crate::{network::Network, relay::relay};
 
 /// How long a client may take over its request: the bytes that tell its
 /// protocol, then a CONNECT head or the SOCKS5 negotiation. Connecting to the
@@ -46,7 +43,7 @@ struct Targets {
 }
 
 /// Accepts connections on `listen` and `socket`, whichever are given, until
-/// accepting fails.
+/// accepting fails; with neither, never returns.
 pub async fn serve(
     listen: Option<SocketAddr>,
     socket: Option<PathBuf>,
@@ -256,23 +253,6 @@ async fn tunnel<S: Client>(
     relay(client, remote)
         .await
         .with_context(|| format!("tunnel to {host}:{port}"))
-}
-
-/// Relays bytes both ways. A direction that ends shuts down its writer while
-/// the other carries on; an error in either drops both connections, so that
-/// neither side waits on a peer that is gone.
-async fn relay(
-    client: impl Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite>,
-    remote: Stream,
-) -> io::Result<()> {
-    let (mut client_read, mut client_write) = client.split();
-    let (mut remote_read, mut remote_write) = remote.split();
-    future::try_join(
-        copy(&mut client_read, &mut remote_write),
-        copy(&mut remote_read, &mut client_write),
-    )
-    .await?;
-    Ok(())
 }
 
 /// A connection with bytes read ahead of its handler, which the handler can

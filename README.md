@@ -3,12 +3,16 @@
 `sukima` keeps a software out-of-band control channel alive on a single Linux host.
 
 When an AI agent (or operator) modifies a host's network configuration, a bad route, firewall rule, `tc` qdisc, or `/etc/resolv.conf` edit can sever the agent's own connection to its model API before it can see the error and recover. `sukima` splits control-plane frames off the shared NIC at the XDP layer into AF_XDP sockets backed by a userspace TCP/IP stack (`smoltcp`), while regular host traffic remains on the kernel stack. The control channel survives host misconfiguration, and commands the agent runs still observe the broken host network as-is.
+The same stack can also carry a management channel the other way in, such as SSH to the host or the Linux router it runs on.
 
 ## How it works
 
 ```text
 harness ──(loopback TCP / Unix socket)──▶ sukima ingress ──▶ smoltcp ──▶ AF_XDP ──▶ XDP ──▶ NIC
                                        (reverse / CONNECT / SOCKS5)
+
+local service ◀──(loopback TCP / Unix socket)── sukima forward ◀── smoltcp ◀── AF_XDP ◀── XDP ◀── NIC ◀── remote peer
+(e.g. sshd)
 ```
 
 - **Ingress**: listens on a loopback TCP address, a Unix socket, or both, and detects each connection's protocol from its opening bytes:
@@ -16,6 +20,11 @@ harness ──(loopback TCP / Unix socket)──▶ sukima ingress ──▶ smo
     `sukima` verifies an `https://` upstream against public root certificates built into the binary, never the host's certificate store, so certificates from private or enterprise CAs are not accepted.
   - `CONNECT` and SOCKS5 (`socks5h://` semantics, DNS resolved by `sukima`) open TCP tunnels to the requested target.
   - Plain HTTP forward proxying is rejected with `400 Bad Request`.
+- **Forwarded ports (management channel)**: each `[[forward]]` entry listens on a TCP port of `sukima`'s address and relays every connection, byte for byte, to a local service on a loopback `ip:port` or a Unix socket.
+  Remote access such as SSH thus keeps working when the host's routes, firewall, or `tc` are broken.
+  A loopback TCP target still depends on the host's loopback networking (e.g. firewall rules on `lo`); a Unix socket target does not.
+  The host's firewall never sees these ports, so access control rests on the service itself (e.g. `sshd` authentication).
+  With a dedicated address any port can be forwarded; when sharing the host's address, the port must lie inside `shared-ports`.
 - **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
 - **Reattachment**: `sukima` tracks the interface by name via netlink. A receive queue count change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
 
@@ -42,7 +51,7 @@ sudo ./target/debug/sukima config.toml
 
 Log verbosity is controlled by `RUST_LOG` (default: `info`).
 
-Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end).
+Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end); forwarded ports relay plain TCP, with no source allowlist.
 
 ### Sharing the host's IPv4 address
 
@@ -53,7 +62,7 @@ address = "192.0.2.2/24"
 shared-ports = [50000, 50127]
 ```
 
-Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`.
+Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`. Forwarded ports (`[[forward]]`) must lie inside the range, as only its ports reach `sukima`.
 
 The host keeps ARP, ICMP and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. In either address mode, gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
 
@@ -65,6 +74,8 @@ Run `cargo test` for the userspace tests and `cargo test -p sukima-ebpf --lib` f
 
 `sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
 In scenarios with an `https://` upstream, such as `reverse-https-tcp`, the origin serves the mock only over HTTPS, with a certificate from a CA the lab makes for the run.
+Inbound scenarios, such as `forward-tcp`, test the management channel the other way round: the `origin` node sends concurrent requests to a local service on the host, both through a port `sukima` forwards and directly to the host's address.
+`forward-shared` does the same on a shared address, where `sukima`'s forwarded port lies inside `shared-ports` and the local service's own port stays with the host.
 
 Build first, then run the lab (requires Docker):
 
@@ -75,7 +86,7 @@ cargo build
 
 Useful flags:
 
-- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`).
+- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`).
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3`).

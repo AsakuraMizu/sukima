@@ -3,14 +3,19 @@
 //! ```text
 //! host (sukima, curl) --eth0-- gw (router, DNS) --eth1-- origin (model API mock, example.com)
 //!  192.0.2.2 (+ .10 if dedicated)  192.0.2.1 / 198.51.100.1    198.51.100.2 :80 http or :443 https
+//!  [local service]                                              [curl, inbound]
 //! ```
 //!
 //! An https origin serves the mock with a certificate from a CA made for the
 //! run, which sukima and curl trust; the mock itself then listens only on the
-//! origin's loopback.
+//! origin's loopback. For inbound runs, the host also runs a local service, a
+//! second mock on port 8080, which sukima forwards a port of its own address
+//! to: 2222 on 192.0.2.10, or on a shared address the top of the shared ports
+//! on 192.0.2.2. The origin is then the client.
 
 use std::{
     fs,
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -34,6 +39,23 @@ const ORIGIN_KEY: &str = "origin.key";
 const TLS_TERMINATOR: &str = "tls-terminator.js";
 /// The inclusive TCP/UDP reservation in shared-address scenarios.
 const SHARED_PORTS: (u16, u16) = (50000, 50127);
+/// The host's own address.
+pub const HOST_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+/// sukima's own address in the host's subnet, unless it shares the host's.
+const SUKIMA_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+/// sukima's forwarded port on its own address, for inbound runs.
+const FORWARD_PORT: u16 = 2222;
+/// sukima's forwarded port on the shared address, for inbound runs: it must
+/// lie in the shared ports, which alone reach sukima.
+const SHARED_FORWARD_PORT: u16 = SHARED_PORTS.1;
+/// The host's local service that sukima forwards to, for inbound runs. It
+/// listens on every address, so the direct request reaches it at its port on
+/// the host's address.
+pub const LOCAL_SERVICE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
+// On a shared address, the shared ports reach sukima; the direct request must
+// reach the host's kernel.
+const _: () =
+    assert!(LOCAL_SERVICE.port() < SHARED_PORTS.0 || LOCAL_SERVICE.port() > SHARED_PORTS.1);
 /// sukima's TCP endpoint in the host.
 pub const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
 /// sukima's log in the case directory.
@@ -71,13 +93,16 @@ pub struct Topology {
     /// The certificate of the CA that issued the origin's, for an https
     /// origin.
     ca: Option<PathBuf>,
+    /// Whether sukima shares the host's address.
     shared: bool,
+    /// Whether the host runs [`LOCAL_SERVICE`] and sukima forwards to it.
+    inbound: bool,
     /// Killed before the namespaces are deleted, so none keeps a namespace
     /// alive.
     children: Vec<Child>,
     pub host: Node,
     gw: Node,
-    origin: Node,
+    pub origin: Node,
 }
 
 /// A network namespace. Nodes with their own kernel (microVMs) will offer the
@@ -88,21 +113,24 @@ pub struct Node {
 
 impl Topology {
     /// Builds the namespaces, links and services, and waits until the host
-    /// reaches the origin by name over what `origin` says. `fixtures` holds
-    /// the replies of the origin's model API mock; `dir`, which must exist,
-    /// receives configs, certificates and logs.
+    /// reaches the origin by name over what `origin` says, and for `inbound`
+    /// runs its [`LOCAL_SERVICE`]. `fixtures` holds the replies of both model
+    /// API mocks; `dir`, which must exist, receives configs, certificates and
+    /// logs.
     pub fn build(
         prefix: &str,
         dir: PathBuf,
         fixtures: &Path,
         origin: Origin,
         shared: bool,
+        inbound: bool,
     ) -> anyhow::Result<Self> {
         let mut topology = Self {
             dir,
             socket: PathBuf::from(format!("/tmp/sukima-{}-{prefix}.sock", std::process::id())),
             ca: None,
             shared,
+            inbound,
             children: vec![],
             host: Node::create(format!("{prefix}-host"))?,
             gw: Node::create(format!("{prefix}-gw"))?,
@@ -112,10 +140,10 @@ impl Topology {
         link(&format!("{prefix}l0"), (&t.host, "eth0"), (&t.gw, "eth0"))?;
         link(&format!("{prefix}l1"), (&t.gw, "eth1"), (&t.origin, "eth0"))?;
 
-        t.host.run(
-            "ip link set lo up && ip link set eth0 up && ip addr add 192.0.2.2/24 dev eth0 && ip \
-             route add default via 192.0.2.1",
-        )?;
+        t.host.run(&format!(
+            "ip link set lo up && ip link set eth0 up && ip addr add {HOST_IP}/24 dev eth0 && ip \
+             route add default via 192.0.2.1"
+        ))?;
         if shared {
             // Reserve before even the readiness check can allocate a port.
             let (first, last) = SHARED_PORTS;
@@ -186,12 +214,24 @@ impl Topology {
             })?,
             Origin::Https => t.serve_https()?,
         }
+        if inbound {
+            t.serve_locally(fixtures)?;
+        }
         Ok(topology)
     }
 
     /// Returns the path of sukima's unix socket endpoint.
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Returns sukima's forwarded endpoint, for inbound runs.
+    pub fn forward(&self) -> SocketAddrV4 {
+        if self.shared {
+            SocketAddrV4::new(HOST_IP, SHARED_FORWARD_PORT)
+        } else {
+            SocketAddrV4::new(SUKIMA_IP, FORWARD_PORT)
+        }
     }
 
     /// Returns the certificate of the CA that issued the origin's, for an
@@ -256,16 +296,46 @@ impl Topology {
         Ok(())
     }
 
-    /// Starts sukima in the host, proxying to `upstream` and trusting the
-    /// origin's CA if it has one, and waits until both its endpoints accept
-    /// requests.
+    /// Runs [`LOCAL_SERVICE`], a model API mock, and waits until it answers.
+    fn serve_locally(&mut self, fixtures: &str) -> anyhow::Result<()> {
+        let mock = self.host.spawn(
+            &[
+                "llmock",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                &LOCAL_SERVICE.port().to_string(),
+                "--fixtures",
+                fixtures,
+                "--validate-on-load",
+                "--log-level",
+                "warn",
+            ],
+            &self.dir.join("local.log"),
+        )?;
+        self.children.push(mock);
+        wait("the host's local service to answer", || {
+            Ok(self
+                .host
+                .sh(&format!(
+                    "curl -sf -o /dev/null -m 1 http://{LOCAL_SERVICE}/health"
+                ))?
+                .status
+                .success())
+        })
+    }
+
+    /// Starts sukima in the host, proxying to `upstream`, trusting the origin's
+    /// CA if it has one and, for inbound runs, forwarding
+    /// [`Topology::forward`] to [`LOCAL_SERVICE`], and waits until all its
+    /// endpoints accept requests.
     pub fn start_sukima(&mut self, binary: &Path, upstream: &str) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
         let addressing = if self.shared {
             let (first, last) = SHARED_PORTS;
-            format!("address = \"192.0.2.2/24\"\nshared-ports = [{first}, {last}]")
+            format!("address = \"{HOST_IP}/24\"\nshared-ports = [{first}, {last}]")
         } else {
-            "address = \"192.0.2.10/24\"".to_owned()
+            format!("address = \"{SUKIMA_IP}/24\"")
         };
         let mut text = format!(
             r#"interface = "eth0"
@@ -278,6 +348,14 @@ upstream = "{upstream}"
 "#,
             self.socket.display()
         );
+        let forwarding = format!(
+            "forwarding port {} to {LOCAL_SERVICE}",
+            self.forward().port()
+        );
+        if self.inbound {
+            let port = self.forward().port();
+            text += &format!("\n[[forward]]\nport = {port}\nto = \"{LOCAL_SERVICE}\"\n");
+        }
         if let Some(ca) = &self.ca {
             text += &format!("\n[experiment]\nupstream-ca = \"{}\"\n", ca.display());
         }
@@ -290,7 +368,9 @@ upstream = "{upstream}"
             if let Some(status) = child.try_wait()? {
                 bail!("sukima exited with {status}");
             }
-            Ok(fs::read_to_string(&log)?.matches("listening on").count() == 2)
+            let text = fs::read_to_string(&log)?;
+            Ok(text.matches("listening on").count() == 2
+                && (!self.inbound || text.contains(&forwarding)))
         });
         self.children.push(child);
         ready

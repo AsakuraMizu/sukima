@@ -2,6 +2,9 @@
 //! to the resolver, and the transport connects to the address. Resolver and
 //! transport are chosen independently, so each can be swapped for the host's
 //! own to compare how the host's configuration affects them.
+//!
+//! Forwarded ports always listen on sukima's own stack, whatever the
+//! transport: the comparison switches replace outbound connections only.
 
 use std::{
     cell::RefCell,
@@ -38,19 +41,20 @@ pub struct Network {
     hosts: HashMap<String, Ipv4Addr>,
     resolver: Resolver,
     transport: Transport,
-    /// sukima's stack, when the resolver or the transport uses it.
+    /// sukima's stack, when the resolver, the transport or a forwarded port
+    /// uses it.
     sukima: Option<Stack>,
 }
 
 impl Network {
     /// Builds the network the config describes, starting sukima's stack if
-    /// the resolver or the transport uses it.
+    /// the resolver, the transport or a forwarded port uses it.
     pub fn new(config: &Config) -> anyhow::Result<Self> {
         let experiment = &config.experiment;
-        let sukima = (experiment.resolver == config::Resolver::Sukima
-            || experiment.transport == config::Transport::Sukima)
-            .then(|| Stack::start(config))
-            .transpose()?;
+        let is_stack_used = experiment.resolver == config::Resolver::Sukima
+            || experiment.transport == config::Transport::Sukima
+            || !config.forward.is_empty();
+        let sukima = is_stack_used.then(|| Stack::start(config)).transpose()?;
         let stack = || sukima.clone().expect("started above when used");
         Ok(Self {
             hosts: config.hosts.clone(),
@@ -82,6 +86,18 @@ impl Network {
         }
     }
 
+    /// Builds a network that listens on `stack`, with the host's own
+    /// transport and resolver, for tests of forwarded ports.
+    #[cfg(test)]
+    pub fn listening_on(stack: Stack) -> Self {
+        Self {
+            hosts: HashMap::new(),
+            resolver: Resolver::System,
+            transport: Transport::Kernel,
+            sukima: Some(stack),
+        }
+    }
+
     /// Runs sukima's stack if the network uses it. Returns only on error.
     pub async fn drive(&self) -> io::Result<()> {
         match &self.sukima {
@@ -96,6 +112,17 @@ impl Network {
         match &self.transport {
             Transport::Sukima(stack) => stack.connect(addr).await.map(Stream::Sukima),
             Transport::Kernel => kernel::TcpStream::connect(addr).await.map(Stream::Kernel),
+        }
+    }
+
+    /// Listens for TCP connections to `port` on sukima's own address.
+    ///
+    /// Fails when sukima's stack is not running, which the config's forwarded
+    /// ports make sure it is, or as [`Stack::listen`] does.
+    pub fn listen(&self, port: u16) -> io::Result<stack::TcpListener> {
+        match &self.sukima {
+            Some(stack) => stack.listen(port),
+            None => Err(io::Error::other("sukima's stack is not running")),
         }
     }
 

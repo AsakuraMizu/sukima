@@ -7,14 +7,15 @@ address = "192.0.2.10/24"
 # Reserve the TCP and UDP ports before starting sukima (see README).
 # shared-ports = [50000, 50127]
 gateway = "192.0.2.1"
-# DNS servers sukima queries over its own stack, in turn. Without it, the host's non-loopback IPv4
-# nameservers are read once at startup, from /run/systemd/resolve/resolv.conf or else
-# /etc/resolv.conf.
+# DNS servers sukima queries over its own stack, in turn. Without it, if `listen` or `socket` is
+# given, the host's non-loopback IPv4 nameservers are read once at startup, from
+# /run/systemd/resolve/resolv.conf or else /etc/resolv.conf.
 dns = ["192.0.2.53"]
 
-# Endpoints for the harness: a loopback TCP address, a unix socket, or both. Each tells a
-# connection's protocol from its first bytes: plain HTTP with a request path goes to `upstream`
-# (for e.g. ANTHROPIC_BASE_URL); HTTP CONNECT and SOCKS5 open a tunnel to the host the client names.
+# Endpoints for the harness: a loopback TCP address, a unix socket, or both (or neither, if ports
+# are forwarded). Each tells a connection's protocol from its first bytes: plain HTTP with a request
+# path goes to `upstream` (for e.g. ANTHROPIC_BASE_URL); HTTP CONNECT and SOCKS5 open a tunnel to
+# the host the client names.
 listen = "127.0.0.1:7890"
 socket = "/run/sukima.sock"
 # Where reverse-proxied requests go: an http:// or https:// URL without a path, such as
@@ -24,3 +25,14 @@ upstream = "https://api.anthropic.com"
 # Static name resolution, consulted before the resolver.
 [hosts]
 "relay.example.com" = "203.0.113.10"
+
+# Forwarded ports: TCP connections to `port` on sukima's address are relayed to `to`, a loopback
+# ip:port or the absolute path of a unix socket, such as "/run/sshd.sock". Any port works with a
+# dedicated address; with shared-ports it must lie inside that range. This keeps a management
+# channel such as SSH open whatever the host's routes, firewall or `tc` do, except that a loopback
+# target still depends on loopback networking, such as firewall rules on `lo`; a unix socket does
+# not. The host's firewall does not apply to these ports: anyone who reaches sukima's address
+# reaches the service.
+# [[forward]]
+# port = 22
+# to = "127.0.0.1:22"

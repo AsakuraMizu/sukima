@@ -154,22 +154,20 @@ impl phy::RxToken for Frame<'_> {
 
 #[cfg(test)]
 mod tests {
-    use smoltcp::phy::{Loopback, Medium, RxToken as _};
-
     use super::*;
-    use crate::stack::{Stack, has_work};
+    use crate::stack::{Stack, has_work, loopback::Loopback};
 
+    /// Returns whether an ARP request went out, and forgets what was sent.
     fn probed(device: &mut Loopback) -> bool {
-        device.receive(Instant::ZERO).is_some_and(|(rx, _)| {
-            rx.consume(|bytes| EthernetFrame::new_unchecked(bytes).ethertype())
-                == EthernetProtocol::Arp
+        device.take().iter().any(|bytes| {
+            EthernetFrame::new_unchecked(bytes.as_slice()).ethertype() == EthernetProtocol::Arp
         })
     }
 
     #[test]
     fn probes_once_on_bind_then_only_while_active() {
         let stack = Stack::detached(50000..=50000);
-        let mut device = Loopback::new(Medium::Ethernet);
+        let mut device = Loopback::default();
         let mut probe = Probe::new(stack.state.borrow().gateway);
         let mut refresh = |device: &mut Loopback, secs| {
             let state = stack.state.borrow();
