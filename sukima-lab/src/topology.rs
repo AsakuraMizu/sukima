@@ -198,7 +198,7 @@ impl Topology {
         issue_origin_certificate(&self.dir)?;
         fs::write(
             self.dir.join(TLS_TERMINATOR),
-            include_str!("../tls-terminator.js"),
+            include_str!("tls-terminator.js"),
         )?;
         let path = |name: &str| {
             let path = self.dir.join(name);
