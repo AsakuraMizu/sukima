@@ -36,8 +36,6 @@ const TLS_TERMINATOR: &str = "tls-terminator.js";
 const SUKIMA_ADDRESS: &str = "192.0.2.10/24";
 /// sukima's TCP endpoint in the host.
 pub const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
-/// sukima's unix socket endpoint, in the case directory.
-pub const SUKIMA_SOCKET: &str = "sukima.sock";
 /// sukima's log in the case directory.
 pub const SUKIMA_LOG: &str = "sukima.log";
 /// How long services may take to come up.
@@ -67,6 +65,9 @@ pub enum Origin {
 
 pub struct Topology {
     dir: PathBuf,
+    /// sukima's unix socket endpoint, kept in `/tmp` so deep repository paths
+    /// do not exceed `SUN_LEN`.
+    socket: PathBuf,
     /// The certificate of the CA that issued the origin's, for an https
     /// origin.
     ca: Option<PathBuf>,
@@ -97,6 +98,7 @@ impl Topology {
     ) -> anyhow::Result<Self> {
         let mut topology = Self {
             dir,
+            socket: PathBuf::from(format!("/tmp/sukima-{}-{prefix}.sock", std::process::id())),
             ca: None,
             children: vec![],
             host: Node::create(format!("{prefix}-host"))?,
@@ -177,6 +179,11 @@ impl Topology {
         Ok(topology)
     }
 
+    /// Returns the path of sukima's unix socket endpoint.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// Returns the certificate of the CA that issued the origin's, for an
     /// https origin.
     pub fn ca(&self) -> Option<&Path> {
@@ -244,7 +251,6 @@ impl Topology {
     /// requests.
     pub fn start_sukima(&mut self, binary: &Path, upstream: &str) -> anyhow::Result<()> {
         let config = self.dir.join("sukima.toml");
-        let socket = self.dir.join(SUKIMA_SOCKET);
         let mut text = format!(
             r#"interface = "eth0"
 address = "{SUKIMA_ADDRESS}"
@@ -254,7 +260,7 @@ listen = "{SUKIMA_LISTEN}"
 socket = "{}"
 upstream = "{upstream}"
 "#,
-            socket.display()
+            self.socket.display()
         );
         if let Some(ca) = &self.ca {
             text += &format!("\n[experiment]\nupstream-ca = \"{}\"\n", ca.display());
@@ -281,6 +287,7 @@ impl Drop for Topology {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let _ = fs::remove_file(&self.socket);
         let _ = fs::remove_dir_all(self.host.etc());
     }
 }

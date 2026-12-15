@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{Origin, SUKIMA_LISTEN, SUKIMA_SOCKET, Topology};
+use crate::topology::{Origin, SUKIMA_LISTEN, Topology};
 
 /// Claude Messages endpoint of the origin's model API mock.
 const MESSAGES: &str = "/v1/messages";
@@ -184,12 +184,11 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
+        let mut topology = Topology::build(prefix, dir, &fixtures, scenario.origin()?)?;
         let sukima_probe = scenario
             .probe
             .replace("{listen}", SUKIMA_LISTEN)
-            .replace("{socket}", &dir.join(SUKIMA_SOCKET).display().to_string());
-
-        let mut topology = Topology::build(prefix, dir, &fixtures, scenario.origin()?)?;
+            .replace("{socket}", &topology.socket().display().to_string());
         topology.start_sukima(&env.sukima, &scenario.upstream)?;
         if let Some(script) = &self.apply {
             topology.host.run(script).context("apply")?;
