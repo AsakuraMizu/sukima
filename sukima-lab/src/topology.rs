@@ -76,7 +76,7 @@ pub struct Topology {
     /// alive.
     children: Vec<Child>,
     pub host: Node,
-    pub gw: Node,
+    gw: Node,
     origin: Node,
 }
 
@@ -294,6 +294,11 @@ upstream = "{upstream}"
         });
         self.children.push(child);
         ready
+    }
+
+    /// Runs a shell script in the gateway, failing on a non-zero exit.
+    pub fn run_gw(&self, script: &str) -> anyhow::Result<()> {
+        self.gw.run(script)
     }
 }
 

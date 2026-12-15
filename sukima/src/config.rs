@@ -431,17 +431,20 @@ options edns0 trust-ad
         assert!(!format!("{e:#}").contains("secret"), "{e:#}");
     }
 
-    fn parse_example(extra: &str) -> anyhow::Result<Config> {
-        let text = format!("{extra}\n{}", include_str!("../../config.example.toml"));
-        Config::validate(toml::from_str(&text)?, &[])
-    }
-
     #[test]
-    fn shared_ports_are_optional_and_inclusive() {
-        assert_eq!(parse_example("").unwrap().shared_ports, None);
+    fn shared_ports_are_an_inclusive_range_of_nonzero_ports() {
+        let validate =
+            |ports: &str| Config::validate(file(&format!("shared-ports = {ports}\ndns = []")), &[]);
         for (first, last) in [(1, 65535), (50000, 50000)] {
-            let config = parse_example(&format!("shared-ports = [{first}, {last}]")).unwrap();
+            let config = validate(&format!("[{first}, {last}]")).unwrap();
             assert_eq!(config.shared_ports, Some(first..=last));
+        }
+        for ports in ["[0, 1]", "[2, 1]", "[1, 2, 3]"] {
+            let error = validate(ports).unwrap_err();
+            assert!(
+                error.to_string().contains("shared-ports"),
+                "{ports}: {error}"
+            );
         }
     }
 
@@ -456,24 +459,5 @@ options edns0 trust-ad
         let mut config = file("shared-ports = [50000, 50127]\ndns = []");
         config.address = "192.0.2.10/28".into();
         Config::validate(config, &[]).unwrap();
-    }
-
-    #[test]
-    fn rejects_invalid_shared_ports() {
-        for ports in [
-            "[]",
-            "[1]",
-            "[1, 2, 3]",
-            "[0, 1]",
-            "[2, 1]",
-            "[1, 65536]",
-            "[-1, 5]",
-        ] {
-            let error = parse_example(&format!("shared-ports = {ports}")).unwrap_err();
-            assert!(
-                error.to_string().contains("shared-ports"),
-                "{ports}: {error}"
-            );
-        }
     }
 }

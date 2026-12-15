@@ -54,9 +54,6 @@ impl Plan {
             bail!("no scenario is a default");
         }
         for case in &self.cases {
-            if matches!(&case.apply, Some(Apply::Steps(steps)) if steps.is_empty()) {
-                bail!("case {}: apply needs at least one step", case.name);
-            }
             let known = case.known.as_ref().and_then(|k| k.scenarios.as_deref());
             if let Some(name) = known
                 .unwrap_or_default()
@@ -140,8 +137,10 @@ impl Scenario {
 #[serde(deny_unknown_fields)]
 pub struct Case {
     pub name: String,
-    /// Perturbation after sukima is up; none for a baseline.
-    apply: Option<Apply>,
+    /// Shell script run in the host after sukima is up; none for a baseline.
+    pub apply: Option<String>,
+    /// Shell script run in the gateway right after `apply`.
+    gw: Option<String>,
     /// Whether the direct request still completes after `apply`. Most cases
     /// are meant to break the host; one that does not is not the case it
     /// means to be.
@@ -150,39 +149,6 @@ pub struct Case {
     /// Why sukima is expected to lose the origin: a dependency it still shares
     /// with the host.
     pub known: Option<Known>,
-}
-
-/// A plain script runs on the host. Multi-node cases list steps in order;
-/// the controller dispatches each step to its own node.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Apply {
-    Host(String),
-    Steps(Vec<Step>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Step {
-    Host(String),
-    Gw(String),
-}
-
-impl Apply {
-    fn run(&self, topology: &Topology) -> anyhow::Result<()> {
-        match self {
-            Self::Host(script) => topology.host.run(script),
-            Self::Steps(steps) => {
-                for step in steps {
-                    match step {
-                        Step::Host(script) => topology.host.run(script)?,
-                        Step::Gw(script) => topology.gw.run(script)?,
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -206,7 +172,7 @@ impl Case {
 
     /// Returns whether the direct request should complete.
     pub fn expects_direct(&self) -> bool {
-        self.apply.is_none() || self.direct_reachable
+        (self.apply.is_none() && self.gw.is_none()) || self.direct_reachable
     }
 
     /// Builds a fresh topology under `prefix`, starts sukima, applies the case
@@ -230,8 +196,11 @@ impl Case {
             .replace("{listen}", SUKIMA_LISTEN)
             .replace("{socket}", &topology.socket().display().to_string());
         topology.start_sukima(&env.sukima, &scenario.upstream)?;
-        if let Some(apply) = &self.apply {
-            apply.run(&topology).context("apply")?;
+        if let Some(script) = &self.apply {
+            topology.host.run(script).context("apply")?;
+        }
+        if let Some(script) = &self.gw {
+            topology.run_gw(script).context("gw")?;
         }
         let cacert = topology
             .ca()

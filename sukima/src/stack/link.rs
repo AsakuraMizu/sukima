@@ -20,7 +20,10 @@ use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use smoltcp::wire::EthernetAddress;
 use tracing::{info, warn};
 
-use super::{Stack, State, arp::Arp};
+use super::{
+    Stack, State,
+    arp::{Arp, Probe},
+};
 use crate::{
     config::Config,
     xdp,
@@ -34,7 +37,9 @@ pub(super) struct Link {
     /// Absent between closing the old queues and binding their replacements.
     pub(super) device: Option<Device>,
     program: xdp::Program,
-    pub(super) arp: Arp,
+    /// Mirrored ARP, present only for a shared address.
+    pub(super) arp: Option<Arp>,
+    pub(super) probe: Probe,
     pub(super) ifindex: u32,
 }
 
@@ -44,17 +49,20 @@ impl Link {
         ifindex: u32,
         address: Ipv4Addr,
         shared_ports: Option<&RangeInclusive<u16>>,
+        gateway: Ipv4Addr,
     ) -> anyhow::Result<Self> {
         let mut program = xdp::Program::attach(ifindex, address, shared_ports)?;
-        let frames = if shared_ports.is_some() {
-            Some(program.take_arp()?)
-        } else {
-            None
+        let arp = match shared_ports {
+            Some(_) => Some(Arp {
+                frames: program.take_arp()?,
+            }),
+            None => None,
         };
         Ok(Self {
             device: None,
             program,
-            arp: Arp::new(frames),
+            arp,
+            probe: Probe::new(gateway),
             ifindex,
         })
     }
@@ -65,7 +73,7 @@ impl Link {
             device
                 .sockets()
                 .map(|(_, fd)| fd)
-                .chain(self.arp.frames.iter().map(AsFd::as_fd))
+                .chain(self.arp.iter().map(|arp| arp.frames.as_fd()))
         })
     }
 
@@ -81,7 +89,10 @@ impl Link {
         for (queue, fd) in device.sockets() {
             self.program.register(queue, fd)?;
         }
-        self.arp.reset();
+        if let Some(arp) = &mut self.arp {
+            arp.reset();
+        }
+        self.probe.reset();
         let mac = device.mac();
         let queues = device.sockets().len();
         info!("{address} on {interface} ({mac}, {queues} queues)");
@@ -97,7 +108,12 @@ impl Stack {
         let ifindex =
             read_ifindex(interface).with_context(|| format!("find interface {interface}"))?;
         let address = config.address.address();
-        let mut link = Link::attach(ifindex, address, config.shared_ports.as_ref())?;
+        let mut link = Link::attach(
+            ifindex,
+            address,
+            config.shared_ports.as_ref(),
+            config.gateway,
+        )?;
         let mac = link.bind(interface, address)?;
         Ok(Self::new(config, mac, Some(link)))
     }
@@ -144,24 +160,20 @@ impl State {
                 ifindex,
                 self.address,
                 self.shared_ports.as_ref(),
+                self.gateway,
             )?),
         };
-        if let Some(device) = &mut link.device {
+        if let Some(device) = &link.device {
+            // The kernel may release queue bindings asynchronously. Keep XDP
+            // attached throughout the wait and any failed retries.
             if xsk::count_queues(interface)? as usize != device.sockets().len() {
-                // The kernel may release queue bindings asynchronously. Keep
-                // XDP attached throughout the wait and any failed retries.
                 info!("{interface} queues changed; rebinding sockets");
-                link.device = None;
+            } else if xsk::read_mac(interface)? != device.mac() {
+                info!("{interface} changed its MAC address; rebinding sockets");
+            } else {
                 return Ok(());
             }
-            let mac = xsk::read_mac(interface)?;
-            if self.iface.hardware_addr() != mac.into() {
-                info!("{interface} changed its address to {mac}");
-                device.set_mac(mac);
-                self.iface.set_hardware_addr(mac.into());
-                link.arp.reset();
-                self.iface.update_ip_addrs(|_| {});
-            }
+            link.device = None;
             return Ok(());
         }
 

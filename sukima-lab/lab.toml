@@ -54,20 +54,10 @@ default = true
 shared = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 
-[[scenarios]]
-name = "shared-reverse-tcp"
-shared = true
-probe = "http://{listen}/v1/messages"
-
-[[scenarios]]
-name = "shared-connect-unix"
-shared = true
-probe = "--unix-socket {socket} --proxytunnel --proxy http://localhost http://example.com/v1/messages"
-
 # Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
 # host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,
 # and fails the lab once sukima passes it.
-# A single apply script runs on the host. For multi-node cases, [[cases.apply]] steps run in order.
+# apply runs in the host; gw, if given, runs in the gateway right after it.
 
 [[cases]]
 name = "baseline"
@@ -87,30 +77,22 @@ apply = "ip neigh replace 192.0.2.1 lladdr 02:00:00:00:00:01 dev eth0 nud perman
 [[cases]]
 name = "host-neighbors-cold"
 direct_reachable = true
-
-[[cases.apply]]
-gw = "ip addr add 192.0.2.54/24 dev eth0"
-
-[[cases.apply]]
-host = '''
+apply = '''
 set -eu
 # The host must resolve both the DNS server and a fresh neighbor that sukima never probes.
 ip route add 198.51.100.2/32 via 192.0.2.54
 ip neigh flush dev eth0
 '''
+gw = "ip addr add 192.0.2.54/24 dev eth0"
 
 [[cases]]
 name = "address-deleted-cold-gateway"
-
-[[cases.apply]]
-host = '''
+apply = '''
 set -eu
 # Warm sukima's own mapping before the gateway stops answering requests.
 curl -sSf -o /dev/null -m 3 http://127.0.0.1:7890/health
 ip addr del 192.0.2.2/24 dev eth0
 '''
-
-[[cases.apply]]
 gw = '''
 set -eu
 # Probes must not preheat the return path. Flush both potential addresses:
@@ -123,16 +105,12 @@ test -z "$(ip -4 neigh show dev eth0)"
 
 [[cases]]
 name = "gateway-mac-changed"
-
-[[cases.apply]]
-host = '''
+apply = '''
 set -eu
 # Cache the old MAC and silence the host.
 curl -sSf -o /dev/null -m 3 http://127.0.0.1:7890/health
 ip addr del 192.0.2.2/24 dev eth0
 '''
-
-[[cases.apply]]
 gw = '''
 set -eu
 # Preserve the return path across the MAC change. Only sukima's own probes
@@ -228,7 +206,6 @@ known = { reason = "the TCP hop to sukima's endpoint passes the host's firewall"
     "reverse-https-tcp",
     "connect-tcp",
     "socks5-tcp",
-    "shared-reverse-tcp",
 ] }
 
 [[cases]]

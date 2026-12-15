@@ -16,7 +16,8 @@ use sukima_ebpf::{Action, classify};
 #[unsafe(no_mangle)]
 static ADDRESS: Global<[u8; 4]> = Global::new([0; 4]);
 
-/// Inclusive host-order port bounds, or `[0, 0]` for a dedicated address.
+/// Inclusive host-order port bounds of a shared address. A zero first port,
+/// never valid in a range, marks a dedicated address; the loader overrides it.
 #[unsafe(no_mangle)]
 static SHARED_PORTS: Global<[u16; 2]> = Global::new([0; 2]);
 
@@ -34,12 +35,12 @@ const MAX_QUEUES: u32 = 256;
 
 #[xdp]
 pub fn sukima(ctx: XdpContext) -> u32 {
-    let data = ctx.data();
-    // SAFETY: XDP supplies a contiguous, initialized packet region from
-    // data to data_end, valid until we return or adjust the packet. No
-    // helper mutates it during classification.
-    let bytes = unsafe { core::slice::from_raw_parts(data as *const u8, ctx.data_end() - data) };
-    match classify(bytes, ADDRESS.load(), SHARED_PORTS.load()) {
+    let packet = ctx.data() as *const u8..ctx.data_end() as *const u8;
+    let ports = SHARED_PORTS.load();
+    // SAFETY: XDP supplies a contiguous, initialized packet region from data
+    // to data_end, valid until we return or adjust the packet. No helper
+    // mutates it during classification.
+    match unsafe { classify(packet, ADDRESS.load(), (ports[0] != 0).then_some(ports)) } {
         Action::Pass => xdp_action::XDP_PASS,
         Action::MirrorArp(frame) => {
             // Losing a copy to a full ring must never block the host's ARP.

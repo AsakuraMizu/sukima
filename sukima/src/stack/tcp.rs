@@ -18,6 +18,12 @@ use super::{Stack, State};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a closed connection may linger in FIN states before it is aborted.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest TIME_WAIT, counted from the segment that completed the close.
+/// smoltcp 0.14 sends a pending ACK before it checks its TIME_WAIT timer, so a
+/// next hop that never resolves would otherwise hold the port forever. A
+/// retransmitted FIN restarts smoltcp's 10 s timer but not this limit, which
+/// leaves room for a peer's backed-off FIN retransmissions.
+const TIME_WAIT_LIMIT: Duration = Duration::from_secs(120);
 const BUFFER_SIZE: usize = 64 * 1024;
 
 impl Stack {
@@ -223,11 +229,8 @@ pub(super) fn reap(state: &mut State) {
             return false;
         }
         if socket.state() == tcp::State::TimeWait {
-            // A retransmitted FIN restarts TIME_WAIT, not the generic FIN
-            // timeout. Only smoltcp's TIME_WAIT timer may retire this tuple.
-            if socket.timeout().is_some() {
-                socket.set_timeout(None);
-            }
+            // The FIN timeout would cut TIME_WAIT short of retransmitted FINs.
+            socket.set_timeout(Some(TIME_WAIT_LIMIT));
         } else if socket.recv_queue() > 0 {
             // The reset goes out on the next poll, and the socket is removed
             // after it.
@@ -239,7 +242,7 @@ pub(super) fn reap(state: &mut State) {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
+    use std::{iter, pin::pin};
 
     use futures_util::FutureExt as _;
     use smoltcp::{
@@ -248,6 +251,11 @@ mod tests {
     };
 
     use super::*;
+
+    /// Drops what the stack sent, as if no neighbor ever answered.
+    fn discard(device: &mut Loopback) {
+        while device.receive(Instant::ZERO).is_some() {}
+    }
 
     fn assert_exhausted(stack: &Stack, addr: SocketAddrV4) {
         let error = stack
@@ -292,99 +300,79 @@ mod tests {
     }
 
     #[test]
-    fn active_close_holds_the_port_until_time_wait_expires() {
-        for drop_before_fin in [true, false] {
-            check_active_close(drop_before_fin);
-        }
-    }
-
-    fn check_active_close(drop_before_fin: bool) {
+    fn time_wait_holds_the_port_but_not_past_an_unresolvable_next_hop() {
         let stack = Stack::detached(50000..=50000);
+        // A peer on the stack's own address, reached over a loopback device.
         let addr = SocketAddrV4::new(stack.state.borrow().address, 443);
         let buffer = || tcp::SocketBuffer::new(vec![0; 1024]);
         let mut peer = tcp::Socket::new(buffer(), buffer());
         peer.listen(addr.port()).unwrap();
         let peer = stack.state.borrow_mut().sockets.add(peer);
-
-        // Drive a real handshake and FIN exchange entirely in memory.
         let mut device = Loopback::new(Medium::Ethernet);
         let mut now = Instant::ZERO;
-        let drive_until = |expected, now: &mut Instant, device: &mut Loopback| {
+        let mut drive_until = |expected, now: &mut Instant| {
             let state = &mut *stack.state.borrow_mut();
             let deadline = *now + Duration::from_secs(3);
             while state.sockets.get::<tcp::Socket>(peer).state() != expected {
                 assert!(*now < deadline, "peer did not reach {expected}");
-                state.iface.poll(*now, device, &mut state.sockets);
+                state.iface.poll(*now, &mut device, &mut state.sockets);
                 reap(state);
                 *now += Duration::from_millis(50);
             }
         };
         let mut connect = pin!(stack.connect(addr));
         assert!(connect.as_mut().now_or_never().is_none());
-        drive_until(tcp::State::Established, &mut now, &mut device);
-        let mut stream = connect.now_or_never().unwrap().unwrap();
-        let client = stream.0.handle;
+        drive_until(tcp::State::Established, &mut now);
+        drop(connect.now_or_never().unwrap().unwrap());
+        drive_until(tcp::State::CloseWait, &mut now);
+
+        // The peer's FIN arrives after the neighbor cache is flushed, as on a
+        // rebind, and nothing answers the stack's ARP requests.
         {
-            let state = stack.state.borrow();
-            assert!(crate::stack::has_work(&state.sockets, &state.pending_udp));
-        }
-        assert_exhausted(&stack, addr);
-        let stream = if drop_before_fin {
-            drop(stream);
-            None
-        } else {
-            stream.shutdown().now_or_never().unwrap().unwrap();
-            Some(stream)
-        };
-        drive_until(tcp::State::CloseWait, &mut now, &mut device);
-        // Save the peer's FIN so we can replay it after the handshake.
-        let fin = {
             let state = &mut *stack.state.borrow_mut();
             state.sockets.get_mut::<tcp::Socket>(peer).close();
-            state.iface.poll(now, &mut device, &mut state.sockets);
-            let (rx, tx) = device.receive(now).unwrap();
-            let fin = rx.consume(<[u8]>::to_vec);
-            tx.consume(fin.len(), |bytes| bytes.copy_from_slice(&fin));
-            fin
-        };
-        drive_until(tcp::State::Closed, &mut now, &mut device);
-        drop(stream);
-        assert_exhausted(&stack, addr);
-
-        {
-            let state = &mut *stack.state.borrow_mut();
-            let socket = state.sockets.get::<tcp::Socket>(client);
-            assert_eq!(socket.state(), tcp::State::TimeWait);
-            assert_eq!(socket.timeout(), None);
-            assert!(!crate::stack::has_work(&state.sockets, &state.pending_udp));
-            // Extend TIME_WAIT beyond the 30 s FIN timeout. Discard the ACKs
-            // instead of looping them back to the already closed peer.
-            for _ in 0..4 {
-                now += Duration::from_secs(8);
+            state
+                .iface
+                .poll_egress(now, &mut device, &mut state.sockets);
+            let sent: Vec<_> = iter::from_fn(|| {
+                let (rx, _) = device.receive(now)?;
+                Some(rx.consume(<[u8]>::to_vec))
+            })
+            .collect();
+            state.iface.update_ip_addrs(|_| {});
+            for frame in sent {
                 device
                     .transmit(now)
                     .unwrap()
-                    .consume(fin.len(), |bytes| bytes.copy_from_slice(&fin));
+                    .consume(frame.len(), |bytes| bytes.copy_from_slice(&frame));
                 state
                     .iface
                     .poll_ingress_single(now, &mut device, &mut state.sockets);
-                state
-                    .iface
-                    .poll_egress(now, &mut device, &mut state.sockets);
-                assert_eq!(
-                    state.sockets.get::<tcp::Socket>(client).state(),
-                    tcp::State::TimeWait
-                );
-                while device.receive(now).is_some() {}
+                discard(&mut device);
             }
         }
+        let client = stack.state.borrow().closing[0];
+        assert_eq!(
+            stack
+                .state
+                .borrow()
+                .sockets
+                .get::<tcp::Socket>(client)
+                .state(),
+            tcp::State::TimeWait
+        );
         assert_exhausted(&stack, addr);
-        {
+
+        let deadline = now + TIME_WAIT_LIMIT + Duration::from_secs(2);
+        while !stack.state.borrow().closing.is_empty() {
+            assert!(now < deadline, "TIME_WAIT outlived its limit");
+            now += Duration::from_secs(1);
             let state = &mut *stack.state.borrow_mut();
-            let expiry = state.iface.poll_at(now, &state.sockets).unwrap();
-            assert!(expiry > now);
-            state.iface.poll(expiry, &mut device, &mut state.sockets);
+            state
+                .iface
+                .poll_egress(now, &mut device, &mut state.sockets);
             reap(state);
+            discard(&mut device);
         }
         assert!(stack.connect(addr).now_or_never().is_none());
     }

@@ -55,7 +55,7 @@ shared-ports = [50000, 50127]
 
 Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`.
 
-The host keeps ARP, ping and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. Gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
+The host keeps ARP, ICMP and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. In either address mode, gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
 
 `sukima` does not reassemble IPv4 fragments. In shared mode XDP drops the first fragment of reserved traffic or an incomplete header that prevents classification. Other first fragments and all later fragments pass to the host. Later fragments can occupy the kernel's reassembly cache until they expire.
 
@@ -76,12 +76,11 @@ cargo build
 Useful flags:
 
 - `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`).
-- `--scenario shared-unix`: run the regular cases with the host and `sukima` sharing an IP.
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3`).
 
-Both the default and full matrices cover host ARP resolution, a cold gateway after address deletion, and a silent gateway MAC change. Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
+Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
 
 ## Workspace layout
 

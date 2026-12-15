@@ -54,11 +54,6 @@ pub struct Stack {
 impl Stack {
     /// Opens the stack with `mac` on `link`, or detached without one.
     fn new(config: &Config, mac: EthernetAddress, mut link: Option<Link>) -> Self {
-        let ports = config.shared_ports.as_ref().unwrap_or(&DEFAULT_PORTS);
-        assert!(
-            *ports.start() > 0 && !ports.is_empty(),
-            "invalid local port range {ports:?}"
-        );
         let mut iface_config = IfaceConfig::new(mac.into());
         iface_config.random_seed = RandomState::new().hash_one(());
         let mut detached = Detached::default();
@@ -76,22 +71,23 @@ impl Stack {
             .add_default_ipv4_route(config.gateway)
             .expect("one route fits");
 
+        let mut state = State {
+            iface,
+            interface: config.interface.clone(),
+            address: config.address.address(),
+            gateway: config.gateway,
+            link,
+            attach_error: None,
+            detached,
+            sockets: SocketSet::new(vec![]),
+            closing: vec![],
+            next_tcp_port: 0,
+            shared_ports: config.shared_ports.clone(),
+            epoch: std_time::Instant::now(),
+        };
+        state.next_tcp_port = random_port(state.ports());
         Self {
-            state: Rc::new(RefCell::new(State {
-                iface,
-                interface: config.interface.clone(),
-                address: config.address.address(),
-                gateway: config.gateway,
-                link,
-                attach_error: None,
-                detached,
-                sockets: SocketSet::new(vec![]),
-                pending_udp: HashSet::new(),
-                closing: vec![],
-                next_tcp_port: random_port(ports),
-                shared_ports: config.shared_ports.clone(),
-                epoch: std_time::Instant::now(),
-            })),
+            state: Rc::new(RefCell::new(state)),
             kick: Rc::default(),
         }
     }
@@ -198,12 +194,12 @@ impl Stack {
         let probe_delay = if let Some(link) = &mut state.link
             && let Some(device) = &mut link.device
         {
-            link.arp
-                .receive(now, &mut state.iface, device, &mut state.sockets);
+            if let Some(arp) = &mut link.arp {
+                arp.receive(now, &mut state.iface, device, &mut state.sockets);
+            }
             state.iface.poll(now, device, &mut state.sockets);
-            let active = has_work(&state.sockets, &state.pending_udp);
-            link.arp
-                .refresh(now, &state.iface, device, state.gateway, active)
+            let active = has_work(&state.sockets);
+            link.probe.refresh(now, &state.iface, device, active)
         } else {
             state
                 .iface
@@ -250,7 +246,8 @@ struct State {
     address: Ipv4Addr,
     /// Next hop to probe independently of the host's neighbor table.
     gateway: Ipv4Addr,
-    /// The XDP attachment outlives individual AF_XDP bindings.
+    /// None while the interface is gone or attaching to it failed. The XDP
+    /// attachment outlives individual AF_XDP bindings.
     link: Option<Link>,
     /// Why the last attempt to attach failed, so that a repeated failure is
     /// reported once.
@@ -258,9 +255,6 @@ struct State {
     /// Device the stack runs on while there is no link.
     detached: Detached,
     sockets: SocketSet<'static>,
-    /// Outstanding requests, including those sent to a stale next-hop MAC
-    /// and no longer visible in smoltcp's UDP send queue.
-    pending_udp: HashSet<SocketHandle>,
     /// Sockets closed by their stream, removed once the connection is gone.
     closing: Vec<SocketHandle>,
     next_tcp_port: u16,
@@ -290,12 +284,12 @@ impl State {
     }
 }
 
-fn has_work(sockets: &SocketSet<'_>, pending_udp: &HashSet<SocketHandle>) -> bool {
-    !pending_udp.is_empty()
-        || sockets.iter().any(|(_, socket)| match socket {
-            Socket::Tcp(tcp) => tcp.is_active(),
-            Socket::Udp(udp) => udp.send_queue() != 0,
-        })
+/// Whether a connection or DNS query may depend on the gateway.
+fn has_work(sockets: &SocketSet<'_>) -> bool {
+    sockets.iter().any(|(_, socket)| match socket {
+        Socket::Tcp(tcp) => tcp.is_active(),
+        Socket::Udp(_) => true,
+    })
 }
 
 /// Picks a starting port in the inclusive range.
