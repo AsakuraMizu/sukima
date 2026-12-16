@@ -1,16 +1,20 @@
-//! Outbound connections: a name is looked up in the static table, then handed
-//! to the resolver, and the transport connects to the address. Resolver and
-//! transport are chosen independently, so each can be swapped for the host's
-//! own to compare how the host's configuration affects them.
+//! Outbound connections look up names in the static table, then use the
+//! configured resolver. The host resolver works with any transport. For
+//! independent DNS, queries use the transport's network namespace or VRF
+//! when configured, and sukima's own stack otherwise.
 //!
 //! Forwarded ports always listen on sukima's own stack, whatever the
 //! transport: the comparison switches replace outbound connections only.
+
+mod netns;
+mod vrf;
 
 use std::{
     cell::RefCell,
     collections::HashMap,
     future, io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -19,6 +23,7 @@ use compio::{
     io::{AsyncRead, AsyncWrite, util::Splittable},
     net::{self as kernel, ToSocketAddrsAsync as _},
 };
+use socket2::{Protocol, Type};
 use tracing::{debug, warn};
 
 use crate::{
@@ -51,25 +56,55 @@ impl Network {
     /// the resolver, the transport or a forwarded port uses it.
     pub fn new(config: &Config) -> anyhow::Result<Self> {
         let experiment = &config.experiment;
-        let is_stack_used = experiment.resolver == config::Resolver::Sukima
-            || experiment.transport == config::Transport::Sukima
-            || !config.forward.is_empty();
-        let sukima = is_stack_used.then(|| Stack::start(config)).transpose()?;
-        let stack = || sukima.clone().expect("started above when used");
+        use config::Transport as Mode;
+        // Start the stack once, on the first request from TCP, DNS or
+        // forwarding.
+        let mut sukima: Option<Stack> = None;
+        let mut stack = || -> anyhow::Result<Stack> {
+            if let Some(stack) = &sukima {
+                return Ok(stack.clone());
+            }
+            let stack = Stack::start(config)?;
+            sukima = Some(stack.clone());
+            Ok(stack)
+        };
+        let transport = match experiment.transport {
+            Mode::Sukima => Transport::Sukima(stack()?),
+            Mode::Kernel => Transport::Kernel,
+            Mode::Netns => {
+                let path = experiment
+                    .netns
+                    .as_deref()
+                    .expect("target validated by Config");
+                Transport::Netns(Rc::new(netns::Namespace::open(path)?))
+            }
+            Mode::Vrf => {
+                let name = experiment
+                    .vrf
+                    .as_deref()
+                    .expect("target validated by Config");
+                Transport::Vrf(Rc::new(vrf::Vrf::open(name)?))
+            }
+        };
+        let resolver = match experiment.resolver {
+            config::Resolver::Sukima => Resolver::Sukima {
+                transport: match &transport {
+                    Transport::Netns(ns) => DnsTransport::Netns(ns.clone()),
+                    Transport::Vrf(vrf) => DnsTransport::Vrf(vrf.clone()),
+                    Transport::Sukima(_) | Transport::Kernel => DnsTransport::Stack(stack()?),
+                },
+                servers: config.dns.clone(),
+                cache: Cache::default(),
+            },
+            config::Resolver::System => Resolver::System,
+        };
+        if !config.forward.is_empty() {
+            stack()?;
+        }
         Ok(Self {
             hosts: config.hosts.clone(),
-            resolver: match experiment.resolver {
-                config::Resolver::Sukima => Resolver::Sukima {
-                    stack: stack(),
-                    servers: config.dns.clone(),
-                    cache: Cache::default(),
-                },
-                config::Resolver::System => Resolver::System,
-            },
-            transport: match experiment.transport {
-                config::Transport::Sukima => Transport::Sukima(stack()),
-                config::Transport::Kernel => Transport::Kernel,
-            },
+            resolver,
+            transport,
             sukima,
         })
     }
@@ -112,6 +147,20 @@ impl Network {
         match &self.transport {
             Transport::Sukima(stack) => stack.connect(addr).await.map(Stream::Sukima),
             Transport::Kernel => kernel::TcpStream::connect(addr).await.map(Stream::Kernel),
+            Transport::Netns(ns) => {
+                let socket = ns.socket(Type::STREAM, Protocol::TCP)?;
+                kernel::TcpSocket::from_std_stream(socket.into())?
+                    .connect(addr.into())
+                    .await
+                    .map(Stream::Kernel)
+            }
+            Transport::Vrf(vrf) => {
+                let socket = vrf.socket(Type::STREAM, Protocol::TCP)?;
+                kernel::TcpSocket::from_std_stream(socket.into())?
+                    .connect(addr.into())
+                    .await
+                    .map(Stream::Kernel)
+            }
         }
     }
 
@@ -135,13 +184,11 @@ impl Network {
         }
         match &self.resolver {
             Resolver::Sukima {
-                stack,
+                transport,
                 servers,
                 cache,
             } => cache
-                .resolve(host, async |name| {
-                    dns::resolve(|| stack.bind_udp(), servers, name).await
-                })
+                .resolve(host, async |name| transport.query(servers, name).await)
                 .await
                 .map_err(|e| io::Error::new(e.kind(), format!("resolve {host}: {e}"))),
             Resolver::System => (host, 0)
@@ -156,10 +203,38 @@ impl Network {
     }
 }
 
+enum DnsTransport {
+    Stack(Stack),
+    Netns(Rc<netns::Namespace>),
+    Vrf(Rc<vrf::Vrf>),
+}
+
+impl DnsTransport {
+    async fn query(&self, servers: &[Ipv4Addr], name: &str) -> Result<dns::Answer, dns::Error> {
+        match self {
+            Self::Stack(stack) => dns::resolve(|| stack.bind_udp(), servers, name).await,
+            Self::Netns(ns) => {
+                let bind = || {
+                    let socket = ns.socket(Type::DGRAM, Protocol::UDP)?;
+                    kernel::UdpSocket::from_std(socket.into())
+                };
+                dns::resolve(bind, servers, name).await
+            }
+            Self::Vrf(vrf) => {
+                let bind = || {
+                    let socket = vrf.socket(Type::DGRAM, Protocol::UDP)?;
+                    kernel::UdpSocket::from_std(socket.into())
+                };
+                dns::resolve(bind, servers, name).await
+            }
+        }
+    }
+}
+
 enum Resolver {
-    /// The configured DNS servers, queried over sukima's stack.
+    /// The configured DNS servers, queried independently of the host resolver.
     Sukima {
-        stack: Stack,
+        transport: DnsTransport,
         servers: Vec<Ipv4Addr>,
         cache: Cache,
     },
@@ -249,6 +324,8 @@ enum Transport {
     Sukima(Stack),
     /// The host's network stack.
     Kernel,
+    Netns(Rc<netns::Namespace>),
+    Vrf(Rc<vrf::Vrf>),
 }
 
 /// A connection over either transport.
