@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::bail;
+use anyhow::anyhow;
 
 use crate::{
     case::{BODY_SIZE, Probe, shell_path},
@@ -31,8 +31,8 @@ pub fn during(
                 shell_path(&body)
             ))
         });
-        // curl can replace the output file on a retry. Remember the response
-        // seen before the fault independently of the file's final contents.
+        // Keep the first response ID so a proxy reconnect cannot substitute
+        // a complete new reply for the interrupted one.
         let response_id = loop {
             match fs::read_to_string(&body) {
                 Ok(sse) => {
@@ -41,19 +41,24 @@ pub fn during(
                         && let Some(id) = data["response_id"].as_str()
                         && !id.is_empty()
                     {
-                        break id.to_owned();
+                        break apply().map(|()| id.to_owned());
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
+                Err(e) => break Err(e.into()),
             }
             if client.is_finished() || start.elapsed() >= timeout {
-                bail!("in-flight request did not receive first delta before apply");
+                break Err(anyhow!(
+                    "in-flight request did not receive first delta before apply"
+                ));
             }
             thread::sleep(Duration::from_millis(10));
         };
-        apply()?;
-        fs::write(dir.join("release"), b"apply completed\n")?;
+        // Release the origin before propagating errors: leaving the scope
+        // waits for the client, which may still be waiting for the origin.
+        let release = fs::write(dir.join("release"), b"");
+        let response_id = response_id?;
+        release?;
         let output = client.join().expect("in-flight probe thread")?;
         Ok(if output.status.success() {
             verify_stream(&fs::read_to_string(&body)?, &response_id)

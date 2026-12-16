@@ -1,18 +1,15 @@
-# Both scenarios request the same Unix path. Each run must get its own
-# socket, DNS records and upstream, including during parallel execution.
+# Parallel runs must have separate Unix sockets, DNS records and upstreams.
 [[scenarios]]
 name = "custom-http"
 default = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 upstream = "http://api.test:8080"
-config = { socket = "/tmp/shared.sock" }
 
 [[scenarios]]
 name = "custom-https"
 default = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 upstream = "https://{prefix}.tls.test:8443"
-config = { socket = "/tmp/shared.sock" }
 in_flight = true
 
 [[cases]]

@@ -1,0 +1,56 @@
+# Allow up to ten seconds for DNS retries before sukima uses a stale answer.
+# Discover the gateway at startup from resolv.conf, skipping the loopback stub.
+[[scenarios]]
+name = "dns-discovery-unix"
+default = true
+timeout_secs = 13
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "printf 'nameserver 127.0.0.53\\nnameserver 192.0.2.1\\n' > /etc/resolv.conf"
+config = { dns = false }
+dnsmasq = ["--host-record=example.com,198.51.100.2", "--local-ttl=1"]
+
+# The first server never answers. Only the backup can resolve the name.
+[[scenarios]]
+name = "dns-failover-unix"
+default = true
+timeout_secs = 13
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+config = { dns = ["192.0.2.99", "192.0.2.1"] }
+dnsmasq = ["--host-record=example.com,198.51.100.2", "--local-ttl=1"]
+
+[[scenarios]]
+name = "dns-cname-unix"
+default = true
+timeout_secs = 13
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+dnsmasq = [
+    "--host-record=origin.test,198.51.100.2",
+    "--cname=alias.test,origin.test",
+    "--cname=example.com,alias.test",
+    "--local-ttl=1",
+]
+
+[[cases]]
+name = "baseline"
+
+[[cases]]
+name = "resolver-unreachable"
+apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"
+
+# Let the cached answer age past sukima's five-second minimum TTL. The
+# refresh must exhaust its DNS retries before using the stale address.
+[[cases]]
+name = "dns-stale-fallback"
+warmup = true
+gw = '''
+set -e
+# Drop DNS queries and allow each client to reach the origin only after
+# it tries to refresh. A still-fresh cache would skip the query and fail.
+nft 'add table ip dns
+     add set ip dns queried { type ipv4_addr; flags dynamic; }
+     add chain ip dns input { type filter hook input priority 0; }
+     add rule ip dns input udp dport 53 add @queried { ip saddr } drop
+     add chain ip dns forward { type filter hook forward priority 0; }
+     add rule ip dns forward ip daddr 198.51.100.2 ip saddr != @queried drop'
+sleep 6
+'''

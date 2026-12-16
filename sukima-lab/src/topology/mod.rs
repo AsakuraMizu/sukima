@@ -13,6 +13,8 @@
 //! to: 2222 on 192.0.2.10, or on a shared address the top of the shared ports
 //! on 192.0.2.2. The origin is then the client.
 
+mod config;
+
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddrV4},
@@ -29,7 +31,8 @@ use rcgen::{
     KeyPair, KeyUsagePurpose,
 };
 
-use crate::case::{BODY_SIZE, Scenario, Upstream, shell_path, shell_quote};
+pub use self::config::RunConfig;
+use crate::case::{BODY_SIZE, Scenario, shell_path, shell_quote};
 
 /// The certificate of the CA that issued the origin's, in the case directory.
 const ORIGIN_CA: &str = "ca.pem";
@@ -65,6 +68,8 @@ const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
 pub const SUKIMA_LOG: &str = "sukima.log";
 /// How long services may take to come up.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Limit process starts if a preflight queue stays busy.
+const MAX_XDP_RETRIES: usize = 8;
 /// Proxy settings the container may inherit, as Docker passes on the client's.
 /// The lab's network is closed, and every request names its own proxy if it
 /// uses one.
@@ -81,24 +86,17 @@ const PROXY_VARIABLES: [&str; 8] = [
 
 pub struct Topology {
     dir: PathBuf,
-    pub upstream: Upstream,
-    /// sukima's unix socket endpoint, kept in `/tmp` by default so deep
-    /// repository paths do not exceed `SUN_LEN`.
-    socket: Option<PathBuf>,
+    pub config: RunConfig,
     /// The certificate of the CA that issued the origin's, for an https
     /// origin.
     ca: Option<PathBuf>,
-    /// Whether sukima shares the host's address.
-    shared: bool,
-    /// Whether the host runs [`LOCAL_SERVICE`] and sukima forwards to it.
-    inbound: bool,
     /// Killed before the namespaces are deleted, so none keeps a namespace
     /// alive.
     children: Vec<Child>,
     sukima: Option<Child>,
-    listen: Option<std::net::SocketAddr>,
     pub host: Node,
-    netns: Option<Node>,
+    // Keep the optional namespace alive for the entire run.
+    _netns: Option<Node>,
     gw: Node,
     pub origin: Node,
 }
@@ -122,21 +120,16 @@ impl Topology {
         fixtures: &Path,
         scenario: &Scenario,
     ) -> anyhow::Result<Self> {
+        let config = RunConfig::new(scenario, prefix, &dir)?;
+        let netns = config.netns.clone().map(Node::create).transpose()?;
         let mut topology = Self {
             dir,
-            upstream: scenario.upstream(prefix)?,
-            socket: None,
+            config,
             ca: None,
-            shared: scenario.shared,
-            inbound: scenario.inbound,
             children: vec![],
             sukima: None,
-            listen: None,
             host: Node::create(format!("{prefix}-host"))?,
-            netns: scenario
-                .needs_netns()
-                .then(|| Node::create(format!("{prefix}-net")))
-                .transpose()?,
+            _netns: netns,
             gw: Node::create(format!("{prefix}-gw"))?,
             origin: Node::create(format!("{prefix}-origin"))?,
         };
@@ -148,7 +141,7 @@ impl Topology {
             "ip link set lo up && ip link set eth0 up && ip addr add {HOST_IP}/24 dev eth0 && ip \
              route add default via 192.0.2.1"
         ))?;
-        if t.shared {
+        if scenario.shared {
             // Reserve before even the readiness check can allocate a port.
             let (first, last) = SHARED_PORTS;
             t.host.run(&format!(
@@ -177,8 +170,8 @@ impl Topology {
             "--log-facility=-",
             &pid_file,
         ];
-        let dns_record = format!("--address=/{}/198.51.100.2", t.upstream.host);
-        if let Some(args) = &scenario.dnsmasq {
+        let dns_record = format!("--address=/{}/198.51.100.2", t.config.upstream.host);
+        if let Some(args) = &t.config.dnsmasq {
             dns_args.extend(args.iter().map(String::as_str));
         } else {
             dns_args.push(&dns_record);
@@ -192,23 +185,21 @@ impl Topology {
         )?;
         // Behind the TLS terminator, the mock listens only on the origin's
         // loopback, so no request reaches it over plaintext.
-        let (mock_address, mock_port) = if t.upstream.tls {
+        let (mock_address, mock_port) = if t.config.upstream.tls {
             ("127.0.0.1", 80)
         } else {
-            ("198.51.100.2", t.upstream.port)
+            ("198.51.100.2", t.config.upstream.port)
         };
         let mock_port = mock_port.to_string();
         let fixtures = fixtures.to_str().context("fixtures path is not UTF-8")?;
-        if let Some(prepare) = &scenario.prepare {
-            t.host
-                .run(&t.expand(prepare, prefix)?)
-                .context("prepare host topology")?;
+        if let Some(prepare) = &t.config.prepare {
+            t.host.run(prepare).context("prepare host topology")?;
         }
         let origin_script = t.dir.join("stream-origin.mjs");
         let release = t.dir.join("release");
         let body_size = BODY_SIZE.to_string();
         let args = if scenario.in_flight {
-            fs::write(&origin_script, include_str!("stream-origin.mjs"))?;
+            fs::write(&origin_script, include_str!("../stream-origin.mjs"))?;
             vec![
                 "node",
                 origin_script.to_str().context("origin path")?,
@@ -234,7 +225,7 @@ impl Topology {
         let mock = t.origin.spawn(&args, &t.dir.join("origin.log"))?;
         t.children.push(mock);
 
-        if t.upstream.tls {
+        if t.config.upstream.tls {
             t.serve_https()?;
         }
         let ca = t
@@ -243,7 +234,7 @@ impl Topology {
             .unwrap_or_default();
         let health = format!(
             "curl -sSf -o /dev/null -m 1{ca} {}/health",
-            shell_quote(&t.upstream.url)
+            shell_quote(&t.config.upstream.url)
         );
         // The certificate may be wrong as well as the terminator late, so the
         // last attempt's error, the first line of curl's, says which.
@@ -258,19 +249,10 @@ impl Topology {
             Ok(output.status.success())
         })
         .map_err(|e| anyhow!("{e:#}: {error}"))?;
-        if t.inbound {
+        if scenario.inbound {
             t.serve_locally(fixtures)?;
         }
         Ok(topology)
-    }
-
-    /// Returns sukima's forwarded endpoint, for inbound runs.
-    fn forward(&self) -> SocketAddrV4 {
-        if self.shared {
-            SocketAddrV4::new(HOST_IP, SHARED_FORWARD_PORT)
-        } else {
-            SocketAddrV4::new(SUKIMA_IP, FORWARD_PORT)
-        }
     }
 
     /// Returns the certificate of the CA that issued the origin's, for an
@@ -290,10 +272,10 @@ impl Topology {
                 .status
                 .success())
         })?;
-        issue_origin_certificate(&self.dir, &self.upstream.host)?;
+        issue_origin_certificate(&self.dir, &self.config.upstream.host)?;
         fs::write(
             self.dir.join(TLS_TERMINATOR),
-            include_str!("tls-terminator.js"),
+            include_str!("../tls-terminator.js"),
         )?;
         let path = |name: &str| {
             let path = self.dir.join(name);
@@ -307,7 +289,7 @@ impl Topology {
                 "node",
                 &script,
                 "198.51.100.2",
-                &self.upstream.port.to_string(),
+                &self.config.upstream.port.to_string(),
                 &cert,
                 &key,
                 "127.0.0.1",
@@ -350,141 +332,61 @@ impl Topology {
         })
     }
 
-    fn expand(&self, text: &str, prefix: &str) -> anyhow::Result<String> {
-        let text = text.replace("{prefix}", prefix);
-        if !text.contains("{netns}") {
-            return Ok(text);
+    /// Starts sukima on the host and waits for the configured listeners.
+    /// A second start replaces the preflight process to clear its DNS cache.
+    pub fn start_sukima(&mut self, binary: &Path) -> anyhow::Result<()> {
+        let restarting = self.sukima.is_some();
+        if restarting {
+            self.stop_preflight()?;
         }
-        let node = self
-            .netns
-            .as_ref()
-            .context("{netns} requires experiment.netns = \"{netns}\"")?;
-        Ok(text.replace("{netns}", &node.ns))
-    }
-
-    /// Starts sukima in the host, proxying to the scenario's upstream, trusting
-    /// the origin's CA if it has one and, for inbound runs, forwarding
-    /// [`Topology::forward`] to [`LOCAL_SERVICE`]. Waits for the configured
-    /// listeners and returns the probe with their addresses filled in.
-    pub fn start_sukima(
-        &mut self,
-        binary: &Path,
-        scenario: &Scenario,
-        prefix: &str,
-    ) -> anyhow::Result<String> {
         let config = self.dir.join("sukima.toml");
-        let mut effective = toml::toml! {
-            interface = "eth0"
-            gateway = "192.0.2.1"
-            dns = ["192.0.2.1"]
-        };
-        let address = if self.shared { HOST_IP } else { SUKIMA_IP };
-        effective.insert("address".into(), format!("{address}/24").into());
-        if self.shared {
-            let (first, last) = SHARED_PORTS;
-            effective.insert(
-                "shared-ports".into(),
-                vec![i64::from(first), i64::from(last)].into(),
-            );
-        }
-        let port = self.forward().port();
-        let forwarding = format!("forwarding port {port} to {LOCAL_SERVICE}");
-        if self.inbound {
-            let target = LOCAL_SERVICE.to_string();
-            let forward = toml::toml! {
-                port = port
-                to = target
-            };
-            effective.insert("forward".into(), vec![forward].into());
-        }
-        effective.insert("listen".into(), SUKIMA_LISTEN.into());
-        effective.insert("socket".into(), "/tmp/sukima.sock".into());
-        for (key, value) in &scenario.config {
-            if matches!(key.as_str(), "listen" | "socket" | "dns") && value.as_bool() == Some(false)
-            {
-                effective.remove(key);
-            } else {
-                effective.insert(key.clone(), value.clone());
-            }
-        }
-        effective.insert("upstream".into(), self.upstream.url.clone().into());
-        // Unix paths are shared across network namespaces. Give every run
-        // its own basename, including when a scenario overrides the path.
-        if let Some(socket) = effective.get_mut("socket") {
-            let path = PathBuf::from(
-                socket
-                    .as_str()
-                    .context("socket must be a path or false")?
-                    .replace("{prefix}", prefix),
-            );
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("invalid socket filename")?;
-            let path = path.with_file_name(format!("{}-{prefix}-{name}", std::process::id()));
-            *socket = path.to_str().context("socket path")?.into();
-            self.socket = Some(path);
-        }
-        if let Some(ca) = &self.ca {
-            effective
-                .entry("experiment")
-                .or_insert_with(|| toml::Table::new().into())
-                .as_table_mut()
-                .context("experiment must be a table")?
-                .entry("upstream-ca")
-                .or_insert(ca.to_str().context("CA path")?.into());
-        }
-        self.listen = effective
-            .get("listen")
-            .and_then(toml::Value::as_str)
-            .map(str::parse)
-            .transpose()
-            .context("invalid listen address")?;
-        let mut probe = scenario
-            .probe
-            .replace("{forward}", &self.forward().to_string());
-        let mut endpoints = 0;
-        for key in ["listen", "socket"] {
-            let placeholder = format!("{{{key}}}");
-            if let Some(value) = effective.get(key).and_then(toml::Value::as_str) {
-                endpoints += 1;
-                probe = probe.replace(&placeholder, value);
-            } else if probe.contains(&placeholder) {
-                bail!("probe references disabled {key}");
-            }
-        }
-        fs::write(
-            &config,
-            self.expand(&toml::to_string_pretty(&effective)?, prefix)?,
-        )?;
-        let probe = self.expand(&probe, prefix)?;
+        fs::write(&config, &self.config.toml)?;
+        let endpoints =
+            usize::from(self.config.listen.is_some()) + usize::from(self.config.socket.is_some());
+        let forwarding = self
+            .config
+            .forward
+            .map(|addr| format!("forwarding port {} to {LOCAL_SERVICE}", addr.port()));
         let log = self.dir.join(SUKIMA_LOG);
         let binary = binary.to_str().context("sukima path is not UTF-8")?;
         let config = config.to_str().context("config path is not UTF-8")?;
         let mut child = self.host.spawn(&[binary, config], &log)?;
-        self.host.sukima_pid = Some(child.id());
+        let mut retries = 0;
         let ready = wait("sukima to listen", || {
             if let Some(status) = child.try_wait()? {
+                // AF_XDP queues can remain busy after waitpid. Retry only
+                // EBUSY from opening those sockets, within the same deadline.
+                let error = fs::read_to_string(&log)?;
+                if restarting
+                    && retries < MAX_XDP_RETRIES
+                    && error.contains("open AF_XDP sockets on ")
+                    && error.contains("(os error 16)")
+                {
+                    retries += 1;
+                    fs::rename(&log, self.dir.join(format!("xdp-busy-{retries}.log")))?;
+                    child = self.host.spawn(&[binary, config], &log)?;
+                    return Ok(false);
+                }
                 bail!("sukima exited with {status}");
             }
             let text = fs::read_to_string(&log)?;
-            Ok((endpoints > 0 || self.inbound)
-                && text.matches("listening on").count() >= endpoints
-                && (!self.inbound || text.contains(&forwarding)))
+            Ok(text.matches("listening on").count() >= endpoints
+                && forwarding.as_ref().is_none_or(|line| text.contains(line)))
         });
+        self.host.sukima_pid = Some(child.id());
         self.sukima = Some(child);
-        ready.map(|()| probe)
+        ready
     }
 
     /// Preserve the preflight log and discard its process-local DNS cache.
-    pub fn stop_preflight(&mut self) -> anyhow::Result<()> {
+    fn stop_preflight(&mut self) -> anyhow::Result<()> {
         let child = self.sukima.as_mut().context("no preflight process")?;
         child.kill()?;
         child.wait()?;
         self.sukima = None;
         self.host.sukima_pid = None;
         // io_uring may still hold the listener after waitpid returns.
-        if let Some(addr) = self.listen {
+        if let Some(addr) = self.config.listen {
             let script = format!("ss -Hltn 'sport = :{}'", addr.port());
             wait("preflight listener to close", || {
                 let output = self.host.sh(&script)?;
@@ -509,7 +411,7 @@ impl Drop for Topology {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(path) = &self.socket
+        if let Some(path) = &self.config.socket
             && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
         {
             let _ = fs::remove_file(path);
@@ -537,7 +439,7 @@ impl Node {
     }
 
     /// Runs a shell script in the namespace. `ip netns exec` also gives it the
-    /// namespace's /sys and /etc/netns/<ns>/resolv.conf.
+    /// namespace's `/sys` and `/etc/netns/<ns>/resolv.conf`.
     pub fn sh(&self, script: &str) -> anyhow::Result<Output> {
         self.exec()
             .args(["sh", "-c", script])

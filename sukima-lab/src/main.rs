@@ -8,6 +8,7 @@ mod topology;
 
 use std::{
     fmt, fs, io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -29,8 +30,8 @@ struct Args {
     /// Lab file with the scenarios and cases.
     #[arg(default_value = "sukima-lab/lab.toml")]
     file: PathBuf,
-    /// Run in this scenario, or in every one for `all`; may be repeated. The
-    /// default scenarios if not given.
+    /// Select a scenario by name, `all` for non-comparison scenarios, or
+    /// `comparison` for comparisons. Repeat to combine. Omit for defaults.
     #[arg(long)]
     scenario: Vec<String>,
     /// Only run cases whose name contains this.
@@ -39,9 +40,9 @@ struct Args {
     /// Runs at once.
     #[arg(short, long, default_value_t = 16)]
     jobs: usize,
-    /// Seconds a request may take before it counts as failed.
+    /// Per-request timeout in seconds (at least 1).
     #[arg(long = "timeout")]
-    timeout_secs: Option<u64>,
+    timeout_secs: Option<NonZeroU64>,
 }
 
 /// Parent of each run's config and log directory and of the results file,
@@ -75,7 +76,9 @@ fn main() -> anyhow::Result<ExitCode> {
         sukima: std::env::current_exe()?.with_file_name("sukima"),
         // Absolute, since some services change directory after starting.
         work: std::env::current_dir()?.join(WORK),
-        timeout: args.timeout_secs.map(Duration::from_secs),
+        timeout: args
+            .timeout_secs
+            .map(|secs| Duration::from_secs(secs.get())),
     };
     match fs::remove_dir_all(&env.work) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),

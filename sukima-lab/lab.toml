@@ -1,28 +1,4 @@
-# The lab runs every case in each scenario it is given, the default ones if none. Each case breaks
-# something in the host's network after sukima is up, then sends a streaming model API request to
-# the origin both directly and through sukima, the way the scenario says. A run passes when the
-# request through sukima completes, except as noted below for comparison, in_flight and known.
-# The direct request checks the case itself. It must succeed for a baseline and fail otherwise unless
-# the case sets direct_reachable, true or in the scenarios listed; otherwise the run is invalid.
-# The host's interface is eth0, its address 192.0.2.2/24 and its gateway 192.0.2.1. The origin,
-# example.com, serves a model API mock over http on port 80 by default. In scenarios with an https://
-# upstream, it serves the mock only over https (default port 443), with a certificate from a CA the lab
-# makes for the run, and the mock itself listens only on the origin's loopback, so such a run
-# cannot pass over plaintext; sukima trusts the CA through [experiment] upstream-ca, and curl
-# through --cacert. In inbound scenarios, the origin is the client instead: it sends both requests
-# to the host, whose local service, a second mock on 127.0.0.1:8080, sukima forwards a port of its
-# own address to.
-# A shared scenario reserves ports in the host namespace and runs sukima on 192.0.2.2.
-
-# Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
-# proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.
-# inbound = true, instead of upstream, makes a scenario inbound; its direct request goes to the
-# local service's port on the host's address, 192.0.2.2:8080. probe holds the curl arguments that
-# send the request through sukima; {listen} and {socket} stand for sukima's TCP and unix socket
-# endpoints, {forward} for its forwarded endpoint: 192.0.2.10:2222, or with shared = true
-# 192.0.2.2:50127, the top of the shared ports, which alone reach sukima on the shared address.
-# concurrency is how many requests each path sends at once, 1 if not given; the path is reached
-# only if all complete. The lab runs in the default ones when given none.
+# See README.md for scenario and case fields, placeholders and results.
 
 [[scenarios]]
 name = "reverse-tcp"
@@ -80,29 +56,19 @@ inbound = true
 probe = "http://{forward}/v1/messages"
 concurrency = 16
 
-# config overrides top-level keys in the generated sukima.toml, except upstream, which the
-# scenario sets for both paths. Set listen or socket to false to disable that endpoint.
-# Use {socket} even for a custom path, as each run gets its own filename.
-# prepare runs in the host before sukima starts. In prepare, config and probe, {prefix} names the run.
-#
-# comparison checks the channel before the fault. Unless warmup is set, the lab
-# then restarts sukima to clear its DNS cache. A measured result records whether the channel
-# stayed reachable.
+# Compare the host TCP stack and system resolver over the same Unix socket entry point.
 [[scenarios]]
 name = "kernel-reverse-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 config = { listen = false, experiment = { transport = "kernel", resolver = "system" } }
 
-# in_flight is incompatible with comparison. It holds the reply open across apply and gw.
-# Both the original reply and the fresh request must complete for the run to pass. In results.json,
-# probes.in_flight and probes.sukima record their results, null on success or the error on failure.
+# Apply the fault between two deltas of the same reply.
 [[scenarios]]
 name = "stream-reverse-unix"
 in_flight = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 
-# Set experiment.netns to "{netns}" to have the lab create a namespace before prepare runs.
 # For netns and VRF, the static scenarios bypass DNS, the system scenarios use the host resolver
 # and the dns scenarios send queries from the comparison interface.
 # Check dnsmasq.log in the run directory for the source of each query.
@@ -171,38 +137,6 @@ transport = "vrf"
 vrf = "vrf7"
 resolver = "sukima"
 
-# dns = false omits the server list so sukima discovers it at startup. The dnsmasq arguments
-# below replace the default DNS record. See tests/dns-stale.toml for an outage after expiry.
-[[scenarios]]
-name = "dns-discovery-unix"
-probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "printf 'nameserver 127.0.0.53\\nnameserver 192.0.2.1\\n' > /etc/resolv.conf"
-config = { dns = false }
-
-[[scenarios]]
-name = "dns-failover-unix"
-# Allow the first query to time out and the backup to resolve its neighbor.
-timeout_secs = 6
-probe = "--unix-socket {socket} http://localhost/v1/messages"
-config = { dns = ["192.0.2.99", "192.0.2.1"] }
-
-[[scenarios]]
-name = "dns-cname-unix"
-probe = "--unix-socket {socket} http://localhost/v1/messages"
-dnsmasq = [
-    "--host-record=origin.test,198.51.100.2",
-    "--cname=alias.test,origin.test",
-    "--cname=example.com,alias.test",
-    "--local-ttl=1",
-]
-
-# Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
-# host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,
-# and fails the lab once sukima passes it.
-# apply runs in the host; gw, if given, runs in the gateway right after it.
-# Set warmup = true to populate the channel's caches before the fault. An in-flight request
-# already warms the channel.
-
 [[cases]]
 name = "baseline"
 
@@ -270,16 +204,6 @@ done
 name = "resolver-unreachable"
 apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"
 direct_reachable = { scenarios = ["forward-tcp", "forward-shared"] }
-
-# Only the comparison domains use .11. A lookup through the host still
-# works, so successful independent DNS here would indicate a fallback.
-[[cases]]
-name = "comparison-dns-unreachable"
-direct_reachable = true
-gw = '''
-nft 'add table inet dns; add chain inet dns input { type filter hook input priority 0; }
-     add rule inet dns input ip saddr 192.0.2.11 udp dport 53 reject'
-'''
 
 [[cases]]
 name = "nft-output-drop"

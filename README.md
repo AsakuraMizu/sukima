@@ -88,7 +88,7 @@ See the [lab configuration reference](sukima-lab/README.md) for standalone tests
 
 Useful flags:
 
-- `--scenario <name>` (repeatable) or `--scenario all`: select client scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`).
+- `--scenario <name>` (repeatable): select scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios or `--scenario comparison` for comparisons.
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3` unless the scenario specifies a timeout).

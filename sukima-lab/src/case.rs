@@ -7,7 +7,7 @@
 use std::{
     collections::HashSet,
     fs,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::Output,
     thread,
@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{HOST_IP, LOCAL_SERVICE, Node, Topology};
+use crate::topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology};
 
 /// The origin when a scenario names none.
 const DEFAULT_UPSTREAM: &str = "http://example.com";
@@ -76,24 +76,29 @@ impl Plan {
         Ok(())
     }
 
-    /// Returns the scenarios `names` asks for: the default ones if none, every
-    /// one for `all`.
+    /// Selects the defaults or the union of the requested groups and scenarios.
     pub fn select(&self, names: &[String]) -> anyhow::Result<Vec<&Scenario>> {
         if names.is_empty() {
             return Ok(self.scenarios.iter().filter(|s| s.is_default).collect());
         }
-        if names.iter().any(|name| name == "all") {
-            return Ok(self.scenarios.iter().collect());
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            let mut matches = self
+                .scenarios
+                .iter()
+                .filter(|s| match name.as_str() {
+                    "all" => !s.comparison,
+                    "comparison" => s.comparison,
+                    _ => s.name == *name,
+                })
+                .peekable();
+            if matches.peek().is_none() {
+                bail!("no scenario matches {name}");
+            }
+            selected.extend(matches.filter(|s| seen.insert(&s.name)));
         }
-        names
-            .iter()
-            .map(|name| {
-                self.scenarios
-                    .iter()
-                    .find(|s| &s.name == name)
-                    .ok_or_else(|| anyhow::anyhow!("no scenario {name}"))
-            })
-            .collect()
+        Ok(selected)
     }
 }
 
@@ -116,28 +121,26 @@ pub struct Scenario {
     #[serde(default, rename = "default")]
     is_default: bool,
     /// The origin as sukima's `upstream`, [`DEFAULT_UPSTREAM`] if none, whose
-    /// scheme says what the origin serves the mock over; the direct request
+    /// scheme says what the origin serves the mock over. The direct request
     /// goes to the same endpoint.
     upstream: Option<String>,
-    /// Whether the origin is the client, reaching the host's local service:
-    /// through a port sukima forwards to it, and directly at its own port on
-    /// the host's address.
+    /// Whether the origin reaches the host's local service both through
+    /// sukima's forwarded port and directly on the host's address.
     #[serde(default)]
     pub inbound: bool,
     /// curl arguments that send the request through sukima. `{listen}` and
     /// `{socket}` stand for sukima's TCP and unix socket endpoints,
     /// `{forward}` for its forwarded endpoint.
     pub probe: String,
-    /// Requests sent at once on each path; the path is reached only if every
-    /// one completes.
+    /// Requests sent at once on each path. All must complete.
     #[serde(default = "one")]
     concurrency: NonZeroUsize,
     #[serde(default)]
     pub config: toml::Table,
     pub prepare: Option<String>,
-    /// DNS records and options in place of the default example.com record.
+    /// DNS records and options in place of the default origin address record.
     pub dnsmasq: Option<Vec<String>>,
-    timeout_secs: Option<u64>,
+    timeout_secs: Option<NonZeroU64>,
     #[serde(default)]
     pub comparison: bool,
     #[serde(default)]
@@ -158,7 +161,9 @@ fn one() -> NonZeroUsize {
 
 impl Scenario {
     fn check(&self) -> anyhow::Result<()> {
-        self.upstream("c0")?;
+        if matches!(self.name.as_str(), "all" | "comparison") {
+            bail!("name reserved for a scenario group");
+        }
         if self.in_flight && self.inbound {
             bail!("in_flight requires an outbound model request");
         }
@@ -168,21 +173,29 @@ impl Scenario {
         if self.config.contains_key("upstream") {
             bail!("use the scenario upstream field instead of config.upstream");
         }
+        for key in ["address", "shared-ports", "forward"] {
+            if self.config.contains_key(key) {
+                bail!("config.{key} is managed by the lab topology");
+            }
+        }
+        if let Some(socket) = self.config.get("socket")
+            && socket.as_bool() != Some(false)
+        {
+            bail!("omit config.socket for a per-run path or set it to false");
+        }
         if self.comparison && self.in_flight {
             bail!("comparison cannot be combined with in_flight");
         }
-        if !self.inbound && self.probe.contains("{forward}") {
-            bail!("the probe names {{forward}}, but the scenario is not inbound");
-        }
+        // Catch invalid placeholders before creating any nodes.
+        RunConfig::new(self, "c0", Path::new("."))?;
         Ok(())
     }
 
-    pub fn upstream(&self, prefix: &str) -> anyhow::Result<Upstream> {
-        let url = self
-            .upstream
-            .as_deref()
-            .unwrap_or(DEFAULT_UPSTREAM)
-            .replace("{prefix}", prefix);
+    pub fn upstream(
+        &self,
+        expand: impl FnOnce(&str) -> anyhow::Result<String>,
+    ) -> anyhow::Result<Upstream> {
+        let url = expand(self.upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM))?;
         let uri: http::Uri = url.parse().context("invalid upstream URL")?;
         let tls = match uri.scheme_str() {
             Some("http") => false,
@@ -209,36 +222,24 @@ impl Scenario {
             tls,
         })
     }
-
-    /// Whether the experiment requests the namespace managed by the lab.
-    pub fn needs_netns(&self) -> bool {
-        self.config
-            .get("experiment")
-            .and_then(toml::Value::as_table)
-            .and_then(|experiment| experiment.get("netns"))
-            .and_then(toml::Value::as_str)
-            == Some("{netns}")
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
     pub name: String,
-    /// Shell script run in the host after sukima is up; none for a baseline.
+    /// Shell script run on the host after sukima starts.
     pub apply: Option<String>,
-    /// Shell script run in the gateway right after `apply`.
+    /// Shell script run on the gateway after any host script.
     gw: Option<String>,
     /// Warm the channel and keep its DNS and neighbor caches across the fault.
     #[serde(default)]
     warmup: bool,
     /// Where the direct request still completes after `apply` and `gw`. Most
-    /// cases are meant to break the host; one that does not is not the case
-    /// it means to be.
+    /// cases are meant to break the host. A mismatch invalidates the run.
     #[serde(default)]
     direct_reachable: DirectReachable,
-    /// Why sukima is expected to lose the origin: a dependency it still shares
-    /// with the host.
+    /// Why the channel is expected to fail in the affected scenarios.
     pub known: Option<Known>,
 }
 
@@ -268,7 +269,7 @@ struct Scope {
 #[serde(deny_unknown_fields)]
 pub struct Known {
     pub reason: String,
-    /// Scenarios the dependency affects; all if none.
+    /// Affected scenarios, or all if omitted.
     scenarios: Option<Vec<String>>,
 }
 
@@ -307,14 +308,14 @@ impl Case {
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
         let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario)?;
-        let sukima_probe = topology.start_sukima(&env.sukima, scenario, prefix)?;
+        topology.start_sukima(&env.sukima)?;
         let cacert = topology
             .ca()
             .map(|ca| format!(" --cacert {}", shell_path(ca)))
             .unwrap_or_default();
-        let timeout = env
-            .timeout
-            .unwrap_or_else(|| Duration::from_secs(scenario.timeout_secs.unwrap_or(3)));
+        let timeout = env.timeout.unwrap_or_else(|| {
+            Duration::from_secs(scenario.timeout_secs.map_or(3, NonZeroU64::get))
+        });
         let command = format!(
             "curl -sSf -m {}{cacert} -H 'content-type: application/json' -H 'anthropic-version: \
              2023-06-01' --data-binary @{}",
@@ -355,13 +356,12 @@ impl Case {
             } else {
                 &topology.host
             };
-            probe(client, "preflight", &sukima_probe)?
+            probe(client, "preflight", &topology.config.probe)?
                 .map_err(anyhow::Error::msg)
                 .context("channel before apply")?;
             if scenario.comparison && !self.warmup {
                 // A cached answer from the preflight would hide a DNS failure.
-                topology.stop_preflight()?;
-                topology.start_sukima(&env.sukima, scenario, prefix)?;
+                topology.start_sukima(&env.sukima)?;
             }
         }
         let apply = || -> anyhow::Result<()> {
@@ -377,7 +377,7 @@ impl Case {
             Some(crate::stream::during(
                 &topology.host,
                 &dir,
-                &format!("{command} {sukima_probe}"),
+                &format!("{command} {}", topology.config.probe),
                 timeout,
                 apply,
             )?)
@@ -393,12 +393,12 @@ impl Case {
         } else {
             (
                 &topology.host,
-                shell_quote(&format!("{}{MESSAGES}", topology.upstream.url)),
+                shell_quote(&format!("{}{MESSAGES}", topology.config.upstream.url)),
             )
         };
         thread::scope(|s| {
             let direct = s.spawn(|| probe(client, "direct", &direct_target));
-            let sukima = probe(client, "sukima", &sukima_probe)?;
+            let sukima = probe(client, "sukima", &topology.config.probe)?;
             Ok(Paths {
                 direct: direct.join().expect("probe thread")?,
                 sukima,
@@ -508,4 +508,38 @@ fn request_json() -> String {
         "messages": [{ "role": "user", "content": "x".repeat(BODY_SIZE) }],
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_upstream_origins() {
+        let parse = |url: &str| {
+            let scenario: Scenario =
+                toml::from_str(&format!("name = 's'\nprobe = 'p'\nupstream = '{url}'")).unwrap();
+            scenario.upstream(|text| Ok(text.to_owned()))
+        };
+        for (url, port, tls) in [
+            ("http://api.test", 80, false),
+            ("https://api.test/", 443, true),
+            ("https://api.test:8443", 8443, true),
+        ] {
+            let origin = parse(url).unwrap();
+            assert_eq!(origin.host, "api.test");
+            assert_eq!(origin.url, url.trim_end_matches('/'));
+            assert_eq!((origin.port, origin.tls), (port, tls));
+        }
+        for url in [
+            "ftp://api.test",
+            "http://user@api.test",
+            "http://api.test/path",
+            "http://api.test/?query",
+            "http://api.test:0",
+            "http://api.test:65536",
+        ] {
+            assert!(parse(url).is_err(), "{url}");
+        }
+    }
 }
