@@ -391,40 +391,31 @@ fn nameservers(text: &str) -> Vec<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use std::process;
+    use tempfile::TempDir;
 
     use super::*;
 
     const A: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
     const B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 53);
 
-    /// A directory of its own under the system's temporary one, removed on
-    /// drop.
-    struct TempDir(PathBuf);
+    /// A temporary directory for resolver configurations, removed on drop.
+    struct Dir(TempDir);
 
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("sukima-{name}-{}", process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+    impl Dir {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
         }
 
         /// Writes `text` to the file `name` in the directory, and returns its
         /// path.
         fn file(&self, name: &str, text: &str) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.0.path().join(name);
             fs::write(&path, text).unwrap();
             path
         }
 
         fn missing(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path().join(name)
         }
     }
 
@@ -462,7 +453,7 @@ options edns0 trust-ad
 
     #[test]
     fn prefers_systemd_resolved_and_falls_back_to_etc() {
-        let dir = TempDir::new("prefers-resolved");
+        let dir = Dir::new();
         let resolved = dir.file("resolved", "nameserver 192.0.2.53\n");
         let stub = dir.file("stub", "nameserver 127.0.0.53\noptions edns0\n");
         let etc = dir.file("etc", "nameserver 127.0.0.53\nnameserver 198.51.100.53\n");
@@ -475,7 +466,7 @@ options edns0 trust-ad
 
     #[test]
     fn omitted_dns_without_usable_host_servers_fails_startup() {
-        let dir = TempDir::new("no-host-dns");
+        let dir = Dir::new();
         let stub = dir.file("stub", "nameserver 127.0.0.53\n");
         let missing = dir.missing("missing");
 
@@ -490,7 +481,7 @@ options edns0 trust-ad
 
     #[test]
     fn omitted_dns_is_read_from_the_host() {
-        let dir = TempDir::new("host-dns");
+        let dir = Dir::new();
         let etc = dir.file("etc", "nameserver 127.0.0.53\nnameserver 198.51.100.53\n");
         let missing = dir.missing("missing");
 
@@ -500,7 +491,7 @@ options edns0 trust-ad
 
     #[test]
     fn explicit_dns_skips_the_host() {
-        let dir = TempDir::new("explicit-dns");
+        let dir = Dir::new();
         let etc = dir.file("etc", "nameserver 198.51.100.53\n");
 
         let config = Config::validate(file("dns = [\"192.0.2.53\"]"), &[&etc]).unwrap();
@@ -552,7 +543,7 @@ options edns0 trust-ad
 
     #[test]
     fn the_system_resolver_needs_no_dns() {
-        let dir = TempDir::new("system-resolver");
+        let dir = Dir::new();
         let missing = dir.missing("missing");
 
         let config = Config::validate(file("[experiment]\nresolver = \"system\""), &[&missing]);
@@ -561,7 +552,7 @@ options edns0 trust-ad
 
     #[test]
     fn forwards_lead_to_loopback_addresses_or_unix_sockets() {
-        let dir = TempDir::new("forwards");
+        let dir = Dir::new();
         let config = Config::validate(
             file(
                 "dns = []\n[[forward]]\nport = 22\nto = \"127.0.0.1:22\"\n[[forward]]\nport = \
@@ -585,7 +576,7 @@ options edns0 trust-ad
 
     #[test]
     fn forward_rejects_other_targets_port_zero_and_repeated_ports() {
-        let dir = TempDir::new("bad-forwards");
+        let dir = Dir::new();
         let missing = dir.missing("missing");
         let validate = |tables: &str| {
             let error = Config::validate(file(&format!("dns = []\n{tables}")), &[&missing])
@@ -663,7 +654,7 @@ options edns0 trust-ad
 
     #[test]
     fn forwards_alone_need_no_ingress_endpoint_nor_dns() {
-        let dir = TempDir::new("forwards-alone");
+        let dir = Dir::new();
         let missing = dir.missing("missing");
         let base = "interface = \"eth0\"\naddress = \"192.0.2.10/24\"\ngateway = \"192.0.2.1\"\n";
 

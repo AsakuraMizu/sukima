@@ -29,10 +29,10 @@ async fn main() -> anyhow::Result<()> {
     let path = std::env::args_os()
         .nth(1)
         .context("usage: sukima <config.toml>")?;
-    let config = Config::load(Path::new(&path))?;
+    let mut config = Config::load(Path::new(&path))?;
     let upstream = config
         .upstream
-        .as_ref()
+        .take()
         .map(|upstream| ingress::Upstream::new(upstream, config.experiment.upstream_ca.as_deref()))
         .transpose()?;
 

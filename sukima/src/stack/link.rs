@@ -166,13 +166,10 @@ impl State {
         if let Some(device) = &link.device {
             // The kernel may release queue bindings asynchronously. Keep XDP
             // attached throughout the wait and any failed retries.
-            if xsk::count_queues(interface)? as usize != device.sockets().len() {
-                info!("{interface} queues changed; rebinding sockets");
-            } else if xsk::read_mac(interface)? != device.mac() {
-                info!("{interface} changed its MAC address; rebinding sockets");
-            } else {
+            let Some(change) = drift(interface, device.sockets().len(), device.mac())? else {
                 return Ok(());
-            }
+            };
+            info!("{interface} {change}; rebinding sockets");
             link.device = None;
             return Ok(());
         }
@@ -184,6 +181,30 @@ impl State {
         self.iface.update_ip_addrs(|_| {});
         Ok(())
     }
+
+    /// Returns whether the interface has other receive queues or another MAC
+    /// address than the bound sockets were opened for, or cannot be read.
+    pub(super) fn is_device_stale(&self) -> bool {
+        let Some(device) = self.link.as_ref().and_then(|link| link.device.as_ref()) else {
+            return false;
+        };
+        !matches!(
+            drift(&self.interface, device.sockets().len(), device.mac()),
+            Ok(None)
+        )
+    }
+}
+
+/// Returns how `interface` differs from sockets opened on its `queues` receive
+/// queues with `mac`, if it does.
+fn drift(interface: &str, queues: usize, mac: EthernetAddress) -> io::Result<Option<&'static str>> {
+    Ok(if xsk::count_queues(interface)? as usize != queues {
+        Some("queues changed")
+    } else if xsk::read_mac(interface)? != mac {
+        Some("changed its MAC address")
+    } else {
+        None
+    })
 }
 
 /// Link notifications from the kernel.
@@ -201,6 +222,28 @@ pub(super) struct Seen {
     /// The device sukima was attached to was deleted or left the namespace,
     /// even if one with the same index is there now.
     pub(super) is_deleted: bool,
+}
+
+impl Seen {
+    /// Notes what `message` says about the interface named `interface`, last
+    /// attached at `ifindex`.
+    fn note(&mut self, message: RouteNetlinkMessage, interface: &str, ifindex: Option<u32>) {
+        let (link, is_deletion) = match message {
+            RouteNetlinkMessage::NewLink(link) => (link, false),
+            // Leaving a bridge also sends a deletion, of the bridge port, with
+            // family AF_BRIDGE.
+            RouteNetlinkMessage::DelLink(link) => {
+                let is_device = link.header.interface_family == AddressFamily::Unspec;
+                (link, is_device)
+            }
+            _ => return,
+        };
+        let is_attached = ifindex == Some(link.header.index);
+        if is_attached || is_named(&link, interface) {
+            self.is_touched = true;
+            self.is_deleted |= is_deletion && is_attached;
+        }
+    }
 }
 
 impl Events {
@@ -244,22 +287,8 @@ impl Events {
             while let Ok(message) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(rest) {
                 let len = (message.header.length as usize).next_multiple_of(NLMSG_ALIGNTO);
                 rest = rest.get(len..).unwrap_or_default();
-                let (link, is_deletion) = match message.payload {
-                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) => {
-                        (link, false)
-                    }
-                    // Leaving a bridge also sends a deletion, of the bridge
-                    // port, with family AF_BRIDGE.
-                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(link)) => {
-                        let is_device = link.header.interface_family == AddressFamily::Unspec;
-                        (link, is_device)
-                    }
-                    _ => continue,
-                };
-                let is_attached = ifindex == Some(link.header.index);
-                if is_attached || is_named(&link, interface) {
-                    seen.is_touched = true;
-                    seen.is_deleted |= is_deletion && is_attached;
+                if let NetlinkPayload::InnerMessage(message) = message.payload {
+                    seen.note(message, interface, ifindex);
                 }
             }
         }
@@ -278,4 +307,73 @@ fn read_ifindex(interface: &str) -> io::Result<u32> {
         .trim()
         .parse()
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use RouteNetlinkMessage::{DelLink, NewLink};
+
+    use super::*;
+
+    const INTERFACE: &str = "eth0";
+    /// Index of the device sukima is attached to.
+    const ATTACHED: u32 = 2;
+
+    fn link(index: u32, family: AddressFamily, name: Option<&str>) -> LinkMessage {
+        let mut link = LinkMessage::default();
+        link.header.index = index;
+        link.header.interface_family = family;
+        link.attributes
+            .extend(name.map(|name| LinkAttribute::IfName(name.into())));
+        link
+    }
+
+    /// Returns whether `messages` touch and delete the attachment at
+    /// `ifindex`.
+    fn seen<const N: usize>(
+        messages: [RouteNetlinkMessage; N],
+        ifindex: Option<u32>,
+    ) -> (bool, bool) {
+        let mut seen = Seen::default();
+        for message in messages {
+            seen.note(message, INTERFACE, ifindex);
+        }
+        (seen.is_touched, seen.is_deleted)
+    }
+
+    #[test]
+    fn a_device_that_left_and_came_back_with_its_index_is_seen_deleted() {
+        let messages = [
+            DelLink(link(ATTACHED, AddressFamily::Unspec, Some(INTERFACE))),
+            NewLink(link(ATTACHED, AddressFamily::Unspec, Some(INTERFACE))),
+        ];
+        assert_eq!(seen(messages, Some(ATTACHED)), (true, true));
+    }
+
+    #[test]
+    fn leaving_a_bridge_is_no_deletion() {
+        let messages = [DelLink(link(
+            ATTACHED,
+            AddressFamily::Bridge,
+            Some(INTERFACE),
+        ))];
+        assert_eq!(seen(messages, Some(ATTACHED)), (true, false));
+    }
+
+    #[test]
+    fn another_device_matters_only_by_the_interface_name() {
+        // A device of the name, replacing the attached one or deleted
+        // meanwhile, calls for a check, but deletes nothing attached.
+        for message in [NewLink as fn(_) -> _, DelLink] {
+            let messages = [message(link(7, AddressFamily::Unspec, Some(INTERFACE)))];
+            assert_eq!(seen(messages, Some(ATTACHED)), (true, false));
+            let messages = [message(link(7, AddressFamily::Unspec, Some(INTERFACE)))];
+            assert_eq!(seen(messages, None), (true, false));
+        }
+        let messages = [
+            NewLink(link(7, AddressFamily::Unspec, Some("eth1"))),
+            DelLink(link(8, AddressFamily::Unspec, None)),
+        ];
+        assert_eq!(seen(messages, Some(ATTACHED)), (false, false));
+    }
 }

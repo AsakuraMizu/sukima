@@ -27,7 +27,10 @@ use futures_util::future;
 use tracing::{debug, info, warn};
 
 pub use self::reverse::Upstream;
-use crate::{network::Network, relay::relay};
+use crate::{
+    network::Network,
+    relay::{CLOSE_GRACE, relay},
+};
 
 /// How long a client may take over its request: the bytes that tell its
 /// protocol, then a CONNECT head or the SOCKS5 negotiation. Connecting to the
@@ -250,7 +253,10 @@ async fn tunnel<S: Client>(
         Tunnel::Connect => client.write_all(connect::ESTABLISHED).await.0?,
         Tunnel::Socks => socks::reply(&mut client, socks::SUCCEEDED).await?,
     }
-    relay(client, remote)
+    // A second handle on the remote connection watches it while the relay owns
+    // the stream, polled in the task that reads it.
+    let (watched, remote) = remote.split();
+    relay(remote, client, || watched.closed(), CLOSE_GRACE)
         .await
         .with_context(|| format!("tunnel to {host}:{port}"))
 }

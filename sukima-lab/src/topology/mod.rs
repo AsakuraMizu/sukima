@@ -45,6 +45,10 @@ const ORIGIN_KEY: &str = "origin.key";
 const TLS_TERMINATOR: &str = "tls-terminator.js";
 /// The inclusive TCP/UDP reservation in shared-address scenarios.
 const SHARED_PORTS: (u16, u16) = (50000, 50127);
+/// Receive and transmit queues each end of the host's link can have. The host
+/// starts with one; the gateway spreads the flows it sends over all of its
+/// own, which reach the host's queues once a case turns them on.
+const HOST_QUEUES: u8 = 4;
 /// The host's own address.
 pub const HOST_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 /// sukima's own address in the host's subnet, unless it shares the host's.
@@ -134,12 +138,22 @@ impl Topology {
             origin: Node::create(format!("{prefix}-origin"))?,
         };
         let t = &mut topology;
-        link(&format!("{prefix}l0"), (&t.host, "eth0"), (&t.gw, "eth0"))?;
-        link(&format!("{prefix}l1"), (&t.gw, "eth1"), (&t.origin, "eth0"))?;
+        link(
+            &format!("{prefix}l0"),
+            (&t.host, "eth0"),
+            (&t.gw, "eth0"),
+            HOST_QUEUES,
+        )?;
+        link(
+            &format!("{prefix}l1"),
+            (&t.gw, "eth1"),
+            (&t.origin, "eth0"),
+            1,
+        )?;
 
         t.host.run(&format!(
-            "ip link set lo up && ip link set eth0 up && ip addr add {HOST_IP}/24 dev eth0 && ip \
-             route add default via 192.0.2.1"
+            "ip link set lo up && ip link set eth0 up && ethtool -L eth0 rx 1 tx 1 && ip addr add \
+             {HOST_IP}/24 dev eth0 && ip route add default via 192.0.2.1"
         ))?;
         if scenario.shared {
             // Reserve before even the readiness check can allocate a port.
@@ -378,8 +392,20 @@ impl Topology {
         ready
     }
 
+    /// Fails if sukima has exited since it started.
+    pub fn check_sukima(&mut self) -> anyhow::Result<()> {
+        if let Some(child) = &mut self.sukima
+            && let Some(status) = child.try_wait()?
+        {
+            bail!("sukima exited with {status}");
+        }
+        Ok(())
+    }
+
     /// Preserve the preflight log and discard its process-local DNS cache.
+    /// Fails if the preflight process exited on its own.
     fn stop_preflight(&mut self) -> anyhow::Result<()> {
+        self.check_sukima().context("preflight")?;
         let child = self.sukima.as_mut().context("no preflight process")?;
         child.kill()?;
         child.wait()?;
@@ -487,13 +513,35 @@ impl Drop for Node {
     }
 }
 
-/// Connects two nodes with a veth pair. The pair is created under names unique
-/// to `id`, so cases running at once never collide, then moved and renamed.
-fn link(id: &str, (a, a_name): (&Node, &str), (b, b_name): (&Node, &str)) -> anyhow::Result<()> {
+/// Connects two nodes with a veth pair, each end with `queues` receive and
+/// transmit queues. The pair is created under names unique to `id`, so cases
+/// running at once never collide, then moved and renamed.
+fn link(
+    id: &str,
+    (a, a_name): (&Node, &str),
+    (b, b_name): (&Node, &str),
+    queues: u8,
+) -> anyhow::Result<()> {
     let (a_tmp, b_tmp) = (format!("{id}a"), format!("{id}b"));
+    let queues = queues.to_string();
     let output = Command::new("ip")
         .args([
-            "link", "add", &a_tmp, "type", "veth", "peer", "name", &b_tmp,
+            "link",
+            "add",
+            &a_tmp,
+            "numrxqueues",
+            &queues,
+            "numtxqueues",
+            &queues,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            &b_tmp,
+            "numrxqueues",
+            &queues,
+            "numtxqueues",
+            &queues,
         ])
         .output()?;
     check(output, &format!("ip link add {a_tmp}"))?;

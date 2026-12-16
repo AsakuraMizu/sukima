@@ -19,3 +19,6 @@ jobs:
           tool: bpf-linker
       - run: cargo build
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      # The packet classifier, outside the default members.
+      - run: cargo test -p sukima-ebpf --lib

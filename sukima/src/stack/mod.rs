@@ -11,7 +11,7 @@ mod udp;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::poll_fn,
     hash::{BuildHasher as _, RandomState},
     io,
@@ -45,6 +45,10 @@ use crate::{config::Config, xsk::Detached};
 
 /// How often the stack retries missing attachments or socket bindings.
 const ATTACH_RETRY: Duration = Duration::from_millis(200);
+/// How often the stack compares the interface's receive queues and MAC
+/// address with those it is bound to: some drivers change them without a link
+/// notification.
+const LINK_CHECK: Duration = Duration::from_secs(2);
 /// Local ports with a dedicated address: the dynamic port range of RFC 6335.
 const DEFAULT_PORTS: RangeInclusive<u16> = 49152..=65535;
 
@@ -90,7 +94,8 @@ impl Stack {
             detached,
             sockets: SocketSet::new(vec![]),
             listeners: vec![],
-            closing: vec![],
+            closing: HashMap::new(),
+            tails: HashMap::new(),
             next_tcp_port: 0,
             shared_ports: config.shared_ports.clone(),
             epoch: std_time::Instant::now(),
@@ -127,6 +132,9 @@ impl Stack {
     /// error.
     pub async fn drive(&self) -> io::Result<()> {
         let mut events = Events::open()?;
+        // Kept across wakeups: a timer made anew on each would skip its due
+        // time whenever frames woke the driver first.
+        let mut next_check = std_time::Instant::now() + LINK_CHECK;
         loop {
             // PollFd owns what it polls. Duplicate descriptors so the stack
             // isn't borrowed across the wait.
@@ -179,6 +187,12 @@ impl Stack {
                         is_notified = true;
                     }
                     () = retry => break Seen::default(),
+                    () = pin!(time::sleep_until(next_check).fuse()) => {
+                        next_check = std_time::Instant::now() + LINK_CHECK;
+                        if self.state.borrow().is_device_stale() {
+                            break Seen::default();
+                        }
+                    }
                 }
                 if is_notified {
                     let state = self.state.borrow();
@@ -200,15 +214,9 @@ impl Stack {
     /// how long the stack may sleep, if there is a deadline at all.
     fn poll(&self) -> Option<Duration> {
         let mut state = self.state.borrow_mut();
-        let state = &mut *state;
         let now = state.now();
-        let mut parts = Parts {
-            iface: &mut state.iface,
-            sockets: &mut state.sockets,
-            listeners: &mut state.listeners,
-            closing: &mut state.closing,
-        };
-        if let Some(link) = &mut state.link
+        let (mut parts, link, detached) = state.split();
+        if let Some(link) = link
             && let Some(device) = &mut link.device
         {
             if let Some(arp) = &mut link.arp {
@@ -219,7 +227,7 @@ impl Stack {
             let probe_delay = link.probe.refresh(now, parts.iface, device, active);
             delay.into_iter().chain(probe_delay).min().map(Into::into)
         } else {
-            parts.poll_on(now, &mut state.detached).map(Into::into)
+            parts.poll_on(now, detached).map(Into::into)
         }
     }
 
@@ -251,40 +259,46 @@ struct Parts<'a> {
     iface: &'a mut Interface,
     sockets: &'a mut SocketSet<'static>,
     listeners: &'a mut [tcp::Listener],
-    closing: &'a mut Vec<SocketHandle>,
+    closing: &'a mut HashMap<SocketHandle, tcp::Closing>,
+    tails: &'a mut HashMap<SocketHandle, Vec<u8>>,
 }
 
 impl Parts<'_> {
     /// Processes frames on `device`, removes closed sockets, and returns how
-    /// long smoltcp may sleep, if there is a deadline at all.
+    /// long the stack may sleep, if there is a deadline at all.
     fn poll_on(
         &mut self,
         now: Instant,
         device: &mut impl phy::Device,
     ) -> Option<smoltcp::time::Duration> {
-        process(now, self.iface, device, self.sockets, self.listeners);
-        tcp::reap(self.sockets, self.closing);
-        self.iface.poll_delay(now, self.sockets)
+        self.process(now, device);
+        let reap_at = tcp::reap(self.sockets, self.closing, now);
+        let delay = self.iface.poll_delay(now, self.sockets);
+        delay.into_iter().chain(reap_at.map(|at| at - now)).min()
     }
-}
 
-/// Does what [`Interface::poll`] does, but maintains the listeners after
-/// every received packet: smoltcp has no backlog, so in a burst of SYNs, those
-/// past the listening sockets would be reset before the pool could be topped
-/// up. It also does after sending, which is when handshakes time out.
-fn process(
-    now: Instant,
-    iface: &mut Interface,
-    device: &mut impl phy::Device,
-    sockets: &mut SocketSet<'static>,
-    listeners: &mut [tcp::Listener],
-) {
-    iface.poll_maintenance(now);
-    while iface.poll_ingress_single(now, device, sockets) != PollIngressSingleResult::None {
+    /// Does what [`Interface::poll`] does, but maintains the listeners after
+    /// every received packet: smoltcp has no backlog, so in a burst of SYNs,
+    /// those past the listening sockets would be reset before the pool could
+    /// be topped up. It also does after sending, which is when handshakes time
+    /// out. Before sending, which is when TIME-WAIT ends, it saves what
+    /// connections in TIME-WAIT have not read yet.
+    fn process(&mut self, now: Instant, device: &mut impl phy::Device) {
+        let Self {
+            iface,
+            sockets,
+            listeners,
+            closing,
+            tails,
+        } = self;
+        iface.poll_maintenance(now);
+        while iface.poll_ingress_single(now, device, sockets) != PollIngressSingleResult::None {
+            tcp::maintain(listeners, sockets);
+        }
+        tcp::save_tails(sockets, closing, tails);
+        while iface.poll_egress(now, device, sockets) == PollResult::SocketStateChanged {}
         tcp::maintain(listeners, sockets);
     }
-    while iface.poll_egress(now, device, sockets) == PollResult::SocketStateChanged {}
-    tcp::maintain(listeners, sockets);
 }
 
 struct State {
@@ -308,7 +322,10 @@ struct State {
     listeners: Vec<tcp::Listener>,
     /// Sockets closed by their stream or reset by their listener's drop,
     /// removed once the connection is gone.
-    closing: Vec<SocketHandle>,
+    closing: HashMap<SocketHandle, tcp::Closing>,
+    /// Bytes that connections in TIME-WAIT received and their streams have
+    /// not read yet.
+    tails: HashMap<SocketHandle, Vec<u8>>,
     next_tcp_port: u16,
     /// The same reservation governs local sockets and every XDP attachment.
     shared_ports: Option<RangeInclusive<u16>>,
@@ -321,6 +338,19 @@ impl State {
     /// Returns smoltcp's time.
     fn now(&self) -> Instant {
         Instant::from_micros(self.epoch.elapsed().as_micros() as i64)
+    }
+
+    /// Splits the state into what a poll works on, the link and the device
+    /// for while there is none.
+    fn split(&mut self) -> (Parts<'_>, &mut Option<Link>, &mut Detached) {
+        let parts = Parts {
+            iface: &mut self.iface,
+            sockets: &mut self.sockets,
+            listeners: &mut self.listeners,
+            closing: &mut self.closing,
+            tails: &mut self.tails,
+        };
+        (parts, &mut self.link, &mut self.detached)
     }
 
     fn ports(&self) -> &RangeInclusive<u16> {

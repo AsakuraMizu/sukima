@@ -25,11 +25,9 @@ impl Vrf {
         socket
             .bind_device(Some(name.as_bytes()))
             .map_err(|e| io::Error::new(e.kind(), format!("bind to VRF {name}: {e}")))?;
-        // A replacement interface can reuse both the name and the index.
-        // Check the bound socket and the current link kind before sending.
-        if socket.device_index_v4()?.map(|i| i.get()) != Some(self.index)
-            || check_vrf(name).map_err(io::Error::other)? != self.index
-        {
+        // Reject a different interface that reused the VRF's name without
+        // blocking the single-threaded runtime on a netlink query.
+        if socket.device_index_v4()?.map(|i| i.get()) != Some(self.index) {
             return Err(io::Error::other(format!(
                 "VRF {name} changed since startup"
             )));

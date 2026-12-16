@@ -47,13 +47,25 @@ impl Arp {
             let Some(frame) = self.frames.next() else {
                 break;
             };
-            let mut input = Input {
-                frame: Some(Frame(&frame)),
-                device,
-            };
-            iface.poll_ingress_single(now, &mut input, sockets);
+            input(&frame, now, iface, device, sockets);
         }
     }
+}
+
+/// Feeds smoltcp a mirrored `frame`, as received on `device`, which carries
+/// any reply.
+fn input(
+    frame: &[u8],
+    now: Instant,
+    iface: &mut Interface,
+    device: &mut impl Device,
+    sockets: &mut SocketSet<'_>,
+) {
+    let mut input = Input {
+        frame: Some(Frame(frame)),
+        device,
+    };
+    iface.poll_ingress_single(now, &mut input, sockets);
 }
 
 /// Asks for the gateway's current MAC without evicting a working entry, so a
@@ -155,32 +167,118 @@ impl phy::RxToken for Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stack::{Stack, has_work, loopback::Loopback};
+    use crate::stack::{
+        Stack, has_work,
+        loopback::{ADDRESS, Loopback},
+    };
 
-    /// Returns whether an ARP request went out, and forgets what was sent.
-    fn probed(device: &mut Loopback) -> bool {
-        device.take().iter().any(|bytes| {
-            EthernetFrame::new_unchecked(bytes.as_slice()).ethertype() == EthernetProtocol::Arp
-        })
+    /// The MAC address of [`Stack::detached`].
+    const MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 1]);
+    const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+    const PEER_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
+    const UNKNOWN: EthernetAddress = EthernetAddress([0; 6]);
+
+    /// Returns the ARP packets sent, with their destinations, and forgets
+    /// them.
+    fn sent(device: &mut Loopback) -> Vec<(EthernetAddress, ArpRepr)> {
+        device
+            .take()
+            .iter()
+            .filter_map(|bytes| {
+                let frame = EthernetFrame::new_checked(bytes.as_slice()).ok()?;
+                if frame.ethertype() != EthernetProtocol::Arp {
+                    return None;
+                }
+                let arp = ArpRepr::parse(&ArpPacket::new_checked(frame.payload()).ok()?).ok()?;
+                Some((frame.dst_addr(), arp))
+            })
+            .collect()
+    }
+
+    fn arp(
+        operation: ArpOperation,
+        (source_hardware_addr, source_protocol_addr): (EthernetAddress, Ipv4Addr),
+        (target_hardware_addr, target_protocol_addr): (EthernetAddress, Ipv4Addr),
+    ) -> ArpRepr {
+        ArpRepr::EthernetIpv4 {
+            operation,
+            source_hardware_addr,
+            source_protocol_addr,
+            target_hardware_addr,
+            target_protocol_addr,
+        }
+    }
+
+    /// Refreshes `probe` at `millis`, active while the stack has work.
+    fn refresh(
+        stack: &Stack,
+        probe: &mut Probe,
+        device: &mut Loopback,
+        millis: i64,
+    ) -> Option<Duration> {
+        let state = stack.state.borrow();
+        let active = has_work(&state.sockets);
+        probe.refresh(Instant::from_millis(millis), &state.iface, device, active)
     }
 
     #[test]
-    fn probes_once_on_bind_then_only_while_active() {
+    fn probes_the_gateway_once_on_bind_then_every_interval_while_active() {
         let stack = Stack::detached(50000..=50000);
+        let gateway = stack.state.borrow().gateway;
+        let request = arp(ArpOperation::Request, (MAC, ADDRESS), (UNKNOWN, gateway));
+        let probed = [(EthernetAddress::BROADCAST, request)];
         let mut device = Loopback::default();
-        let mut probe = Probe::new(stack.state.borrow().gateway);
-        let mut refresh = |device: &mut Loopback, secs| {
-            let state = stack.state.borrow();
-            let active = has_work(&state.sockets);
-            probe.refresh(Instant::from_secs(secs), &state.iface, device, active)
-        };
-        assert_eq!(refresh(&mut device, 0), None);
-        assert!(probed(&mut device));
-        assert_eq!(refresh(&mut device, 60), None);
-        assert!(!probed(&mut device));
+        let mut probe = Probe::new(gateway);
 
-        let _query = stack.bind_udp().unwrap();
-        assert!(refresh(&mut device, 60).is_some());
-        assert!(probed(&mut device));
+        assert_eq!(refresh(&stack, &mut probe, &mut device, 0), None);
+        assert_eq!(sent(&mut device), probed);
+        assert_eq!(refresh(&stack, &mut probe, &mut device, 60_000), None);
+        assert_eq!(sent(&mut device), []);
+
+        let query = stack.bind_udp().unwrap();
+        let delay = refresh(&stack, &mut probe, &mut device, 60_000);
+        assert_eq!(delay, Some(PROBE_INTERVAL));
+        assert_eq!(sent(&mut device), probed);
+        let delay = refresh(&stack, &mut probe, &mut device, 60_400);
+        assert_eq!(delay, Some(Duration::from_millis(600)));
+        assert_eq!(sent(&mut device), []);
+        let delay = refresh(&stack, &mut probe, &mut device, 61_000);
+        assert_eq!(delay, Some(PROBE_INTERVAL));
+        assert_eq!(sent(&mut device), probed);
+
+        // Idle again, the probes stop until the next bind.
+        drop(query);
+        assert_eq!(refresh(&stack, &mut probe, &mut device, 62_000), None);
+        assert_eq!(sent(&mut device), []);
+        probe.reset();
+        assert_eq!(refresh(&stack, &mut probe, &mut device, 70_000), None);
+        assert_eq!(sent(&mut device), probed);
+    }
+
+    #[test]
+    fn a_mirrored_request_is_answered_on_the_device() {
+        let stack = Stack::detached(50000..=50000);
+        let asked = arp(ArpOperation::Request, (PEER_MAC, PEER), (UNKNOWN, ADDRESS));
+        // As mirrored: the Ethernet header and the ARP packet, no padding.
+        let mut frame = vec![0; EthernetFrame::<&[u8]>::buffer_len(asked.buffer_len())];
+        let mut ethernet = EthernetFrame::new_unchecked(&mut frame[..]);
+        ethernet.set_src_addr(PEER_MAC);
+        ethernet.set_dst_addr(EthernetAddress::BROADCAST);
+        ethernet.set_ethertype(EthernetProtocol::Arp);
+        asked.emit(&mut ArpPacket::new_unchecked(ethernet.payload_mut()));
+
+        let mut device = Loopback::default();
+        {
+            let state = &mut *stack.state.borrow_mut();
+            input(
+                &frame,
+                Instant::ZERO,
+                &mut state.iface,
+                &mut device,
+                &mut state.sockets,
+            );
+        }
+        let reply = arp(ArpOperation::Reply, (MAC, ADDRESS), (PEER_MAC, PEER));
+        assert_eq!(sent(&mut device), [(PEER_MAC, reply)]);
     }
 }

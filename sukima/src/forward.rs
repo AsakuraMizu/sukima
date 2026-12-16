@@ -21,17 +21,12 @@ use tracing::{debug, info, warn};
 use crate::{
     config::{Forward, Target},
     network::Network,
-    relay::relay_watching,
+    relay::{CLOSE_GRACE, relay},
     stack,
 };
 
 /// How long connecting to a local service may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long bytes from a client whose connection is closed may take to reach
-/// the local service, the time sukima gives a closed connection to finish:
-/// an orderly close keeps its tail, a reset or a vanished peer does not hold
-/// the forwarding forever.
-const CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 /// The forwarded ports, listening.
 pub struct Forwarder {
@@ -113,8 +108,7 @@ async fn relay_to<S>(
     // stream. The relay polls the watches in this task, which also reads the
     // client, as the socket's one waker for reads requires.
     let (watched, client) = client.split();
-    let closed = || watched.closed();
-    if let Err(e) = relay_watching(client, remote, closed, grace).await {
+    if let Err(e) = relay(client, remote, || watched.closed(), grace).await {
         debug!("forward port {port} to {target}: {e}");
     }
 }
@@ -144,6 +138,17 @@ mod tests {
     /// Bounds every test, so that a regression fails rather than hangs.
     const TIMEOUT: Duration = Duration::from_secs(10);
 
+    /// Runs `test` while `stack` runs on a loopback device of its own.
+    async fn looped<T>(stack: &Stack, test: impl Future<Output = T>) -> T {
+        let run = async {
+            select! {
+                () = pin!(stack.drive_looped().fuse()) => unreachable!("the driver never returns"),
+                t = pin!(test.fuse()) => t,
+            }
+        };
+        time::timeout(TIMEOUT, run).await.expect("timed out")
+    }
+
     /// Forwards [`PORT`] of a looped stack to `to`, and runs `client` on a
     /// connection to it.
     async fn run<T>(to: Target, client: impl AsyncFnOnce(stack::TcpStream) -> T) -> T {
@@ -157,14 +162,13 @@ mod tests {
                 .expect("connect to the forwarded port");
             client(stream).await
         };
-        let run = async {
+        looped(&stack, async {
             select! {
                 never = pin!(forwarder.serve().fuse()) => match never {},
-                () = pin!(stack.drive_looped().fuse()) => unreachable!("the driver never returns"),
                 t = pin!(test.fuse()) => t,
             }
-        };
-        time::timeout(TIMEOUT, run).await.expect("timed out")
+        })
+        .await
     }
 
     /// Sends a request on `client` and ends it, then reads the reply until
@@ -241,13 +245,7 @@ mod tests {
             };
             future::join(relaying, peers).await
         };
-        let run = async {
-            select! {
-                () = pin!(stack.drive_looped().fuse()) => unreachable!("the driver never returns"),
-                _ = pin!(test.fuse()) => {}
-            }
-        };
-        time::timeout(TIMEOUT, run).await.expect("timed out");
+        looped(&stack, test).await;
     }
 
     /// A target's input that takes no bytes until it is opened.
@@ -333,13 +331,7 @@ mod tests {
             };
             future::join(relaying, peers).await
         };
-        let run = async {
-            select! {
-                () = pin!(stack.drive_looped().fuse()) => unreachable!("the driver never returns"),
-                _ = pin!(test.fuse()) => {}
-            }
-        };
-        time::timeout(TIMEOUT, run).await.expect("timed out");
+        looped(&stack, test).await;
         assert_eq!(gate.written(), b"tail");
     }
 
@@ -376,13 +368,7 @@ mod tests {
                 .await
                 .expect("the relay outlived the grace after the reset");
         };
-        let run = async {
-            select! {
-                () = pin!(stack.drive_looped().fuse()) => unreachable!("the driver never returns"),
-                () = pin!(test.fuse()) => {}
-            }
-        };
-        time::timeout(TIMEOUT, run).await.expect("timed out");
+        looped(&stack, test).await;
         assert!(gate.written().is_empty());
     }
 

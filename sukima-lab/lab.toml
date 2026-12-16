@@ -271,6 +271,40 @@ ip link set eth0 up
 kill -CONT "$SUKIMA_PID"
 '''
 
+# The host's link turns on more receive queues, as `ethtool -L` does. The gateway already spreads
+# its flows over that many, but a probe's flows may still all land on the first queue, so the case
+# also requires sukima to have bound an AF_XDP socket on each queue before the probes start. A
+# comparison transport may leave sukima without a stack, and so without an XDP program on eth0.
+[[cases]]
+name = "queues-added"
+apply = '''
+set -eu
+stack=$(ip link show dev eth0 | grep -c xdp || true)
+ethtool -L eth0 rx 4 tx 4
+[ "$stack" -gt 0 ] || exit 0
+for _ in $(seq 100); do
+    [ "$(ss -H --xdp | wc -l)" -eq 4 ] && exit 0
+    sleep 0.1
+done
+echo "sukima did not bind the new queues: $(ss -H --xdp)" >&2
+exit 1
+'''
+direct_reachable = true
+
+# The host's interface takes a new MAC address. The gateway forgets its neighbors and takes IP
+# frames from the host's and sukima's addresses only from the new MAC, so sukima has to send from it
+# too. A comparison interface with a MAC of its own stays unaffected.
+[[cases]]
+name = "host-mac-changed"
+apply = "ip link set eth0 address 02:00:00:00:02:34"
+gw = '''
+set -eu
+nft 'add table netdev mac; add chain netdev mac in { type filter hook ingress device eth0 priority 0; }
+    add rule netdev mac in ip saddr { 192.0.2.2, 192.0.2.10 } ether saddr != 02:00:00:00:02:34 drop'
+ip -4 neigh flush dev eth0
+'''
+direct_reachable = true
+
 [[cases]]
 name = "nft-output-drop-loopback"
 apply = "nft 'add table inet t; add chain inet t o { type filter hook output priority 0; policy drop; }'"

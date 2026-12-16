@@ -12,25 +12,22 @@ use compio::{
 };
 use futures_util::{FutureExt as _, future, select};
 
+/// How long bytes from a connection on sukima's stack may take to reach the
+/// other side once the connection is closed: an orderly close keeps its tail,
+/// a reset or a vanished peer does not hold the relay forever.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(30);
+
 /// Relays bytes both ways between `a` and `b`. A direction that ends shuts
 /// down its writer while the other carries on; an error in either drops both
 /// connections, so that neither side waits on a peer that is gone.
-pub async fn relay(
-    a: impl Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite>,
-    b: impl Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite>,
-) -> io::Result<()> {
-    relay_watching(a, b, future::pending::<()>, Duration::ZERO).await
-}
-
-/// Relays as [`relay`] does, watching `a` with futures from `a_closed`, which
-/// resolve once `a`'s connection is closed: a direction that waits on `b` alone
-/// would otherwise not notice.
 ///
-/// While bytes from `b` to `a` may still come, sukima has not closed its side,
-/// so `a` closing means it was reset or timed out: the relay fails at once.
-/// Bytes from `a` to `b` may still be on their way after an orderly close, so
-/// they get `grace` to reach `b` before the relay fails.
-pub async fn relay_watching<F: Future<Output = ()>>(
+/// `a` is watched with futures from `a_closed`, which resolve once `a`'s
+/// connection is closed: a direction that waits on `b` alone would otherwise
+/// not notice. While bytes from `b` to `a` may still come, sukima has not
+/// closed its side, so `a` closing means it was reset or timed out: the relay
+/// fails at once. Bytes from `a` to `b` may still be on their way after an
+/// orderly close, so they get `grace` to reach `b` before the relay fails.
+pub async fn relay<F: Future<Output = ()>>(
     a: impl Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite>,
     b: impl Splittable<ReadHalf: AsyncRead, WriteHalf: AsyncWrite>,
     a_closed: impl Fn() -> F,

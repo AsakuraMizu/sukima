@@ -23,6 +23,7 @@ use compio::{
     io::{AsyncRead, AsyncWrite, util::Splittable},
     net::{self as kernel, ToSocketAddrsAsync as _},
 };
+use futures_util::future::Either;
 use socket2::{Protocol, Type};
 use tracing::{debug, warn};
 
@@ -332,6 +333,18 @@ enum Transport {
 pub enum Stream {
     Sukima(stack::TcpStream),
     Kernel(kernel::TcpStream),
+}
+
+impl Stream {
+    /// Returns a future that resolves once a connection on sukima's stack is
+    /// closed, as [`stack::TcpStream::closed`] does; never for one on the
+    /// host's stack, whose reads and writes alone report its end.
+    pub fn closed(&self) -> impl Future<Output = ()> + 'static {
+        match self {
+            Self::Sukima(s) => Either::Left(s.closed()),
+            Self::Kernel(_) => Either::Right(future::pending()),
+        }
+    }
 }
 
 impl AsyncRead for Stream {

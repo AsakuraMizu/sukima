@@ -14,7 +14,7 @@ use compio_tls::{
     },
 };
 use cyper_core::{CompioTimer, HyperStream};
-use http::{HeaderValue, Request, Response, StatusCode, Uri, header::HOST};
+use http::{Request, Response, StatusCode, Uri, header::HOST};
 use http_body_util::{Either, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use tracing::{debug, warn};
@@ -76,6 +76,10 @@ async fn send(
     upstream: &Upstream,
     mut req: Request<Incoming>,
 ) -> anyhow::Result<Response<Incoming>> {
+    // Each request gets an upstream connection of its own, resolved and opened
+    // afresh, so that none outlives a change on the path. It costs a handshake
+    // per request and, when sukima closes it first, a local port held in
+    // TIME-WAIT.
     let stream = upstream.connect(network).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(stream).await?;
     runtime::spawn(async move {
@@ -86,40 +90,33 @@ async fn send(
     .detach();
     let uri = Uri::try_from(req.uri().path_and_query().map_or("/", |p| p.as_str()))?;
     *req.uri_mut() = uri;
-    req.headers_mut().insert(HOST, upstream.authority.clone());
+    req.headers_mut()
+        .insert(HOST, upstream.target.authority.clone());
     Ok(sender.send_request(req).await?)
 }
 
 /// Where reverse-proxied requests go, and how to reach it.
 pub struct Upstream {
-    host: String,
-    port: u16,
-    /// Value for the rewritten `Host` header.
-    authority: HeaderValue,
+    target: config::Upstream,
     /// For an https upstream, the TLS client that verifies its certificate
-    /// for `host`.
+    /// for the configured host.
     tls: Option<TlsConnector>,
 }
 
 impl Upstream {
-    /// Prepares to reach `upstream`. An https upstream's certificate is
-    /// verified against the built-in roots, or the CA certificates in the PEM
-    /// file `ca` instead when given.
-    pub fn new(upstream: &config::Upstream, ca: Option<&Path>) -> anyhow::Result<Self> {
-        let tls = if upstream.is_tls {
-            ServerName::try_from(upstream.host.as_str()).with_context(|| {
-                format!("upstream: {} is not a valid TLS server name", upstream.host)
+    /// Prepares to reach `target`. An https upstream's certificate is verified
+    /// against the built-in roots, or the CA certificates in the PEM file `ca`
+    /// instead when given.
+    pub fn new(target: config::Upstream, ca: Option<&Path>) -> anyhow::Result<Self> {
+        let tls = if target.is_tls {
+            ServerName::try_from(target.host.as_str()).with_context(|| {
+                format!("upstream: {} is not a valid TLS server name", target.host)
             })?;
             Some(tls_connector(ca)?)
         } else {
             None
         };
-        Ok(Self {
-            host: upstream.host.clone(),
-            port: upstream.port,
-            authority: upstream.authority.clone(),
-            tls,
-        })
+        Ok(Self { target, tls })
     }
 
     /// Opens a connection to the upstream, completing the TLS handshake for
@@ -134,7 +131,7 @@ impl Upstream {
         network: &Network,
         handshake_timeout: Duration,
     ) -> anyhow::Result<HyperStream<Stream>> {
-        let (host, port) = (&self.host, self.port);
+        let (host, port) = (&self.target.host, self.target.port);
         let stream = network
             .connect(host, port)
             .await
@@ -208,6 +205,7 @@ mod tests {
         },
     };
     use futures_util::{StreamExt as _, stream};
+    use http::HeaderValue;
     use http_body_util::{BodyExt as _, Empty, StreamBody};
     use hyper::body::Frame;
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
@@ -374,7 +372,7 @@ mod tests {
             authority: HeaderValue::from_str(&authority).unwrap(),
             is_tls: true,
         };
-        Upstream::new(&upstream, Some(ca.path())).unwrap()
+        Upstream::new(upstream, Some(ca.path())).unwrap()
     }
 
     /// Returns a network on which [`NAME`] is loopback.
@@ -573,15 +571,15 @@ mod tests {
 
     #[test]
     fn upstream_ca_must_hold_a_certificate() {
-        let https = config::Upstream {
+        let https = || config::Upstream {
             host: NAME.into(),
             port: 443,
             authority: HeaderValue::from_static(NAME),
             is_tls: true,
         };
         let missing = Path::new("/nonexistent/sukima-ca.pem");
-        assert!(Upstream::new(&https, Some(missing)).is_err());
+        assert!(Upstream::new(https(), Some(missing)).is_err());
         let empty = NamedTempFile::new().unwrap();
-        assert!(Upstream::new(&https, Some(empty.path())).is_err());
+        assert!(Upstream::new(https(), Some(empty.path())).is_err());
     }
 }

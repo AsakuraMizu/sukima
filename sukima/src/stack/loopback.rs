@@ -17,7 +17,7 @@ use smoltcp::{
     time::Instant,
 };
 
-use super::{Parts, Stack};
+use super::Stack;
 
 /// The address of [`Stack::detached`].
 pub const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
@@ -99,13 +99,7 @@ impl Stack {
     /// Does what [`Stack::poll`] does without a link, on `device` at `now`.
     pub(super) fn poll_on(&self, device: &mut Loopback, now: Instant) -> Option<Duration> {
         let mut state = self.state.borrow_mut();
-        let state = &mut *state;
-        let mut parts = Parts {
-            iface: &mut state.iface,
-            sockets: &mut state.sockets,
-            listeners: &mut state.listeners,
-            closing: &mut state.closing,
-        };
+        let (mut parts, ..) = state.split();
         parts.poll_on(now, device).map(Into::into)
     }
 

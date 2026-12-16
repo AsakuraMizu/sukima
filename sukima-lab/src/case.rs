@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::Output,
@@ -341,6 +341,7 @@ impl Case {
             for output in &outputs {
                 let _ = fs::remove_file(output);
             }
+            let failures = failures?;
             Ok(match failures.as_slice() {
                 [] => Ok(()),
                 [reason] if concurrency == 1 => Err(reason.clone()),
@@ -396,27 +397,28 @@ impl Case {
                 shell_quote(&format!("{}{MESSAGES}", topology.config.upstream.url)),
             )
         };
-        thread::scope(|s| {
+        let paths = thread::scope(|s| {
             let direct = s.spawn(|| probe(client, "direct", &direct_target));
             let sukima = probe(client, "sukima", &topology.config.probe)?;
-            Ok(Paths {
+            anyhow::Ok(Paths {
                 direct: direct.join().expect("probe thread")?,
                 sukima,
                 in_flight,
             })
-        })
+        })?;
+        // A sukima that died during the case would pass for an outage.
+        topology.check_sukima()?;
+        Ok(paths)
     }
 }
 
 /// Returns why each failed request of a parallel curl failed, in request
 /// order, judged from its write-out lines (`urlnum exitcode errormsg`) and
-/// from `outputs`, the files it wrote the responses to. A request without a
-/// write-out line failed before curl could report it; its reason is curl's
-/// stderr, prefixed when there are other requests.
-fn failures(output: &Output, outputs: &[PathBuf]) -> Vec<String> {
+/// from `outputs`, the files it wrote the responses to. Fails when curl did
+/// not report on every request, or a response cannot be read: the lab's
+/// fault, such as wrong arguments, rather than the network's.
+fn failures(output: &Output, outputs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
     let mut results: Vec<Option<(&str, &str)>> = vec![None; outputs.len()];
     for line in stdout.lines() {
         let mut fields = line.splitn(3, ' ');
@@ -427,25 +429,42 @@ fn failures(output: &Output, outputs: &[PathBuf]) -> Vec<String> {
             *result = Some((code, fields.next().unwrap_or_default()));
         }
     }
-    results
-        .into_iter()
-        .zip(outputs)
-        .filter_map(|(result, path)| match result {
-            None if outputs.len() == 1 => Some(stderr.to_owned()),
-            None => Some(format!("curl reported nothing: {stderr}")),
-            Some((code, message)) if code != "0" => Some(format!("curl: ({code}) {message}")),
-            // Any complete HTTP response satisfies curl; the stream itself is
-            // complete only once its last event has arrived.
-            Some(_)
-                if !fs::read_to_string(path)
-                    .unwrap_or_default()
-                    .contains("event: message_stop") =>
-            {
-                Some("the stream ended before message_stop".to_owned())
-            }
-            Some(_) => None,
-        })
-        .collect()
+    let mut failures = vec![];
+    for (result, path) in results.into_iter().zip(outputs) {
+        let Some((code, message)) = result else {
+            bail!(
+                "curl reported nothing on {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        };
+        if code != "0" {
+            failures.push(format!("curl: ({code}) {message}"));
+            continue;
+        }
+        // Any complete HTTP response satisfies curl; the stream itself is
+        // complete only once its last event has arrived. curl writes no file
+        // for an empty body.
+        let text = match fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            text => text.with_context(|| format!("read {}", path.display()))?,
+        };
+        if !ends_with_message_stop(&text) {
+            failures.push("the stream ended before message_stop".to_owned());
+        }
+    }
+    Ok(failures)
+}
+
+/// Returns whether an SSE stream ends with a complete `message_stop` event:
+/// its data, then the blank line that ends an event.
+fn ends_with_message_stop(text: &str) -> bool {
+    let Some(events) = text.strip_suffix("\n\n") else {
+        return false;
+    };
+    let last = events.rsplit("\n\n").next().unwrap_or_default();
+    last.lines().any(|line| line == "event: message_stop")
+        && last.lines().any(|line| line.starts_with("data:"))
 }
 
 /// One value per path a request can take.

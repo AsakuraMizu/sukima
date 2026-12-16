@@ -26,7 +26,7 @@ local service ◀──(loopback TCP / Unix socket)── sukima forward ◀─�
   The host's firewall never sees these ports, so access control rests on the service itself (e.g. `sshd` authentication).
   With a dedicated address any port can be forwarded; when sharing the host's address, the port must lie inside `shared-ports`.
 - **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
-- **Reattachment**: `sukima` tracks the interface by name via netlink. A receive queue count change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
+- **Reattachment**: `sukima` tracks the interface by name via netlink, and periodically compares its receive queues and MAC address with those it is bound to, since some drivers change them without a notification. Such a change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
 
 See [docs/design.md](docs/design.md) for system invariants, trade-offs, and known residual dependencies.
 
@@ -51,7 +51,7 @@ sudo ./target/debug/sukima config.toml
 
 Log verbosity is controlled by `RUST_LOG` (default: `info`).
 
-Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end); forwarded ports relay plain TCP, with no source allowlist.
+Current scope: static IPv4 address on a single interface; reverse-proxy upstreams over `http://` or `https://` (HTTP/1.1 only, each request on a fresh upstream connection; use `CONNECT` or SOCKS5 when the client handles TLS end-to-end); forwarded ports relay plain TCP, with no source allowlist.
 
 ### Sharing the host's IPv4 address
 
@@ -62,7 +62,7 @@ address = "192.0.2.2/24"
 shared-ports = [50000, 50127]
 ```
 
-Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`. Forwarded ports (`[[forward]]`) must lie inside the range, as only its ports reach `sukima`.
+Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`: each reverse-proxied request opens a fresh upstream connection, and one that `sukima` closes first holds its port in `TIME_WAIT` for at least 10 seconds afterwards. Forwarded ports (`[[forward]]`) must lie inside the range, as only its ports reach `sukima`.
 
 The host keeps ARP, ICMP and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. In either address mode, gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
 

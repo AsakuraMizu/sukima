@@ -9,9 +9,10 @@
 //! the oldest handshake gives way to the newest.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::poll_fn,
     io,
+    mem::MaybeUninit,
     net::SocketAddrV4,
     rc::Rc,
     task::{Poll, Waker},
@@ -24,7 +25,7 @@ use compio::{
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::{Socket as AnySocket, tcp},
-    time::Duration,
+    time::{Duration, Instant},
     wire::IpAddress,
 };
 
@@ -35,7 +36,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// before it is established, so that a handshake whose last ACK never comes
 /// does not hold its socket.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a closed connection may linger in FIN states before it is aborted.
+/// How long a connection whose stream is dropped may take to finish closing,
+/// counted from the drop, before it is aborted.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest TIME_WAIT, counted from the segment that completed the close.
 /// smoltcp 0.14 sends a pending ACK before it checks its TIME_WAIT timer, so a
@@ -52,14 +54,14 @@ const LISTEN_POOL: usize = 4;
 /// established ones. It bounds the buffers a SYN flood makes the stack
 /// allocate.
 const MAX_UNACCEPTED: usize = 32;
-/// How often an accepted connection that idles probes its peer.
+/// How often an established connection that idles probes its peer.
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
-/// How long an accepted connection may go without a packet from its peer,
+/// How long an established connection may go without a packet from its peer,
 /// answers to keep-alives included, before it is aborted. Several missed
-/// probes, since the path may be lossy during the very outages forwarded
-/// ports are for; but bounded, since the local service, such as sshd, only
-/// probes its hop to sukima, and would otherwise keep a session whose peer is
-/// gone forever.
+/// probes, since the path may be lossy during the very outages sukima is for;
+/// but bounded, since what sukima relays the connection to, such as sshd
+/// behind a forwarded port or the client of a tunnel, only sees its hop to
+/// sukima, and would otherwise wait on a peer that is gone forever.
 const PEER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 impl Stack {
@@ -104,7 +106,7 @@ impl Stack {
         poll_fn(|cx| {
             stream.0.with(|socket| match socket.state() {
                 tcp::State::Established => {
-                    socket.set_timeout(None);
+                    watch_peer(socket);
                     Poll::Ready(Ok(()))
                 }
                 tcp::State::Closed => {
@@ -180,9 +182,6 @@ impl Stack {
 
 /// A port of the stack's address that accepts TCP connections. Dropping it
 /// stops listening and resets the connections it has not handed out.
-///
-/// An accepted connection probes a peer that idles every [`KEEP_ALIVE`], and
-/// is aborted once its peer has sent nothing for [`PEER_TIMEOUT`].
 pub struct TcpListener {
     stack: Stack,
     port: u16,
@@ -237,7 +236,7 @@ impl Drop for TcpListener {
             // The reset goes out on the next poll, and the socket is removed
             // after it.
             state.sockets.get_mut::<tcp::Socket>(handle).abort();
-            state.closing.push(handle);
+            state.closing.insert(handle, Closing::default());
         }
         self.stack.kick();
     }
@@ -299,8 +298,7 @@ impl Listener {
                 tcp::State::Established | tcp::State::CloseWait => {
                     // Replaces the handshake timeout, which would abort a
                     // connection that idles.
-                    socket.set_timeout(Some(PEER_TIMEOUT));
-                    socket.set_keep_alive(Some(KEEP_ALIVE));
+                    watch_peer(socket);
                     self.ready.push_back(handle);
                     is_ready = true;
                     false
@@ -418,8 +416,19 @@ fn new_socket() -> tcp::Socket<'static> {
     )
 }
 
+/// Makes an established connection probe its peer every [`KEEP_ALIVE`] while
+/// it idles, and abort once the peer has sent nothing for [`PEER_TIMEOUT`].
+fn watch_peer(socket: &mut tcp::Socket<'_>) {
+    socket.set_timeout(Some(PEER_TIMEOUT));
+    socket.set_keep_alive(Some(KEEP_ALIVE));
+}
+
 /// A connection over the stack. Its halves share the socket, which is closed
 /// once both are dropped; shutting down the write half sends FIN.
+///
+/// Once established, the connection probes a peer that idles every
+/// [`KEEP_ALIVE`], and is aborted once its peer has sent nothing for
+/// [`PEER_TIMEOUT`].
 pub struct TcpStream(Rc<Socket>);
 
 impl TcpStream {
@@ -460,6 +469,9 @@ impl AsyncRead for TcpStream {
             let dst = buf.as_uninit();
             if dst.is_empty() {
                 return Poll::Ready(Ok(0));
+            }
+            if let Some(n) = self.0.read_tail(dst) {
+                return Poll::Ready(Ok(n));
             }
             self.0.with(|socket| {
                 let n = socket.recv(|data| {
@@ -559,40 +571,97 @@ impl Socket {
         let mut state = self.stack.state.borrow_mut();
         f(state.sockets.get_mut(self.handle))
     }
+
+    /// Reads from the bytes [`save_tails`] saved, once the connection is in
+    /// TIME-WAIT: none past them, as the peer's FIN came after them.
+    fn read_tail(&self, dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
+        let mut state = self.stack.state.borrow_mut();
+        let tail = state.tails.get_mut(&self.handle)?;
+        let n = tail.len().min(dst.len());
+        for (dst, src) in dst.iter_mut().zip(tail.drain(..n)) {
+            dst.write(src);
+        }
+        Some(n)
+    }
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        self.with(|socket| {
-            socket.close();
-            if socket.is_open() {
-                socket.set_timeout(Some(CLOSE_TIMEOUT));
-            }
-        });
-        self.stack.state.borrow_mut().closing.push(self.handle);
+        self.with(|socket| socket.close());
+        let mut state = self.stack.state.borrow_mut();
+        state.tails.remove(&self.handle);
+        state.closing.insert(self.handle, Closing::default());
+        drop(state);
         self.stack.kick();
     }
 }
 
-/// Removes closed sockets whose connection is gone, and resets those that keep
-/// receiving data nobody will read.
-pub(super) fn reap(sockets: &mut SocketSet<'static>, closing: &mut Vec<SocketHandle>) {
-    closing.retain(|&handle| {
+/// A socket whose stream is gone, kept until its connection is.
+#[derive(Default)]
+pub(super) struct Closing {
+    /// When the connection is aborted unless it has closed or reached
+    /// TIME-WAIT, set by the first [`reap`] after the close. smoltcp's own
+    /// timeout counts from the peer's last packet, which may be long before
+    /// the close, and would reset a peer that idled at once.
+    deadline: Option<Instant>,
+}
+
+/// Removes closed sockets whose connection is gone, resets those that keep
+/// receiving data nobody will read or outlive their deadline, and returns the
+/// next deadline.
+pub(super) fn reap(
+    sockets: &mut SocketSet<'static>,
+    closing: &mut HashMap<SocketHandle, Closing>,
+    now: Instant,
+) -> Option<Instant> {
+    let mut next: Option<Instant> = None;
+    closing.retain(|&handle, Closing { deadline }| {
+        let deadline = *deadline.get_or_insert(now + CLOSE_TIMEOUT);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
-        if socket.state() == tcp::State::Closed {
-            sockets.remove(handle);
-            return false;
-        }
-        if socket.state() == tcp::State::TimeWait {
-            // The FIN timeout would cut TIME_WAIT short of retransmitted FINs.
-            socket.set_timeout(Some(TIME_WAIT_LIMIT));
-        } else if socket.recv_queue() > 0 {
+        match socket.state() {
+            tcp::State::Closed => {
+                sockets.remove(handle);
+                return false;
+            }
+            tcp::State::TimeWait => socket.set_timeout(Some(TIME_WAIT_LIMIT)),
             // The reset goes out on the next poll, and the socket is removed
             // after it.
-            socket.abort();
+            _ if socket.recv_queue() > 0 || now >= deadline => socket.abort(),
+            _ => next = Some(next.map_or(deadline, |next| next.min(deadline))),
         }
         true
     });
+    next
+}
+
+/// Saves the unread bytes of connections in TIME-WAIT for their streams to
+/// read: smoltcp discards a socket's buffers when TIME-WAIT ends, possibly
+/// before the stream reads them, as when a relay waits on a slow target. Runs
+/// before smoltcp sends, which is when TIME-WAIT ends.
+pub(super) fn save_tails(
+    sockets: &mut SocketSet<'static>,
+    closing: &HashMap<SocketHandle, Closing>,
+    tails: &mut HashMap<SocketHandle, Vec<u8>>,
+) {
+    for (handle, socket) in sockets.iter_mut() {
+        let AnySocket::Tcp(socket) = socket else {
+            continue;
+        };
+        if socket.state() != tcp::State::TimeWait
+            || tails.contains_key(&handle)
+            || closing.contains_key(&handle)
+        {
+            continue;
+        }
+        let mut tail = Vec::with_capacity(socket.recv_queue());
+        let mut take = |data: &mut [u8]| {
+            tail.extend_from_slice(data);
+            (data.len(), data.len())
+        };
+        // The receive buffer is a ring: its bytes may come in two slices.
+        while matches!(socket.recv(&mut take), Ok(1..)) {}
+        tails.insert(handle, tail);
+    }
 }
 
 #[cfg(test)]
@@ -966,22 +1035,98 @@ mod tests {
         (lab, listener, client, stream)
     }
 
-    #[test]
-    fn an_idle_accepted_connection_lives_on_while_its_peer_answers() {
-        let (mut lab, _listener, client, stream) = accepted();
-        lab.run(PEER_TIMEOUT * 3, Duration::from_secs(1));
-        assert_eq!(lab.state_of(client), tcp::State::Established);
-        assert_eq!(stream.0.with(|s| s.state()), tcp::State::Established);
+    /// Returns a lab with a connection from the stack to its own listener on
+    /// [`PORT`], and both its streams: the outbound one, then the accepted
+    /// one.
+    fn connected() -> (Lab, TcpListener, TcpStream, TcpStream) {
+        let mut lab = Lab::new();
+        let mut listener = lab.stack.listen(PORT).unwrap();
+        let stack = lab.stack.clone();
+        let mut connect = pin!(stack.connect(SocketAddrV4::new(ADDRESS, PORT)));
+        assert!(connect.as_mut().now_or_never().is_none());
+        lab.settle();
+        let outbound = connect.now_or_never().unwrap().unwrap();
+        let (accepted, _) = listener.accept().now_or_never().unwrap();
+        (lab, listener, outbound, accepted)
+    }
+
+    fn state(stream: &TcpStream) -> tcp::State {
+        stream.0.with(|socket| socket.state())
     }
 
     #[test]
-    fn an_accepted_connection_whose_peer_is_gone_is_aborted() {
-        let (mut lab, _listener, _client, stream) = accepted();
+    fn idle_connections_live_on_while_their_peers_answer() {
+        let (mut lab, _listener, outbound, accepted) = connected();
+        lab.run(PEER_TIMEOUT * 3, Duration::from_secs(1));
+        assert_eq!(state(&outbound), tcp::State::Established);
+        assert_eq!(state(&accepted), tcp::State::Established);
+    }
+
+    #[test]
+    fn connections_whose_peer_is_gone_are_aborted_both_ways() {
+        let (mut lab, _listener, outbound, accepted) = connected();
         lab.device.is_cut = true;
         lab.run(PEER_TIMEOUT - KEEP_ALIVE, Duration::from_secs(1));
-        assert_eq!(stream.0.with(|s| s.state()), tcp::State::Established);
+        assert_eq!(state(&outbound), tcp::State::Established);
+        assert_eq!(state(&accepted), tcp::State::Established);
         lab.run(KEEP_ALIVE * 2, Duration::from_secs(1));
-        assert_eq!(stream.0.with(|s| s.state()), tcp::State::Closed);
+        assert_eq!(state(&outbound), tcp::State::Closed);
+        assert_eq!(state(&accepted), tcp::State::Closed);
+    }
+
+    #[test]
+    fn a_close_after_the_peer_idled_still_ends_in_a_fin() {
+        let (mut lab, _listener, client, stream) = accepted();
+        // The peer ends its side, then sends nothing for longer than a close
+        // may take.
+        lab.with(client, |socket| socket.close());
+        lab.settle();
+        lab.run(
+            CLOSE_TIMEOUT + Duration::from_secs(10),
+            Duration::from_secs(1),
+        );
+        assert_eq!(state(&stream), tcp::State::CloseWait);
+        lab.answers();
+
+        drop(stream);
+        lab.settle();
+        assert_eq!(lab.resets(), 0);
+        assert_eq!(lab.state_of(client), tcp::State::TimeWait);
+    }
+
+    #[test]
+    fn a_close_that_never_completes_is_aborted_after_the_close_timeout() {
+        let (mut lab, _listener, _client, stream) = accepted();
+        lab.device.is_cut = true;
+        drop(stream);
+        let step = Duration::from_secs(1);
+        lab.run(CLOSE_TIMEOUT - step, step);
+        assert_eq!(lab.stack.state.borrow().closing.len(), 1);
+        lab.run(step * 3, step);
+        assert!(lab.stack.state.borrow().closing.is_empty());
+    }
+
+    #[test]
+    fn bytes_unread_when_time_wait_ends_are_still_read() {
+        let (mut lab, _listener, client, mut stream) = accepted();
+        // The stream's side closes first, so the peer's FIN leads to
+        // TIME-WAIT, with bytes not read yet.
+        stream.shutdown().now_or_never().unwrap().unwrap();
+        lab.settle();
+        lab.with(client, |socket| {
+            socket.send_slice(b"tail").unwrap();
+            socket.close();
+        });
+        lab.settle();
+        assert_eq!(state(&stream), tcp::State::TimeWait);
+        lab.run(Duration::from_secs(15), Duration::from_secs(1));
+        assert_eq!(state(&stream), tcp::State::Closed);
+
+        let BufResult(n, data) = stream.read(Vec::with_capacity(16)).now_or_never().unwrap();
+        assert_eq!(n.unwrap(), 4);
+        assert_eq!(data, b"tail");
+        let BufResult(n, _) = stream.read(Vec::with_capacity(16)).now_or_never().unwrap();
+        assert_eq!(n.unwrap(), 0);
     }
 
     #[test]
@@ -1133,7 +1278,7 @@ mod tests {
         }
         device.is_cut = true;
         stack.poll_on(&mut device, now);
-        let client = stack.state.borrow().closing[0];
+        let client = *stack.state.borrow().closing.keys().next().unwrap();
         assert_eq!(
             stack
                 .state
