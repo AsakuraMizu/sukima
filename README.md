@@ -93,7 +93,9 @@ Useful flags:
 
 Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
 
-To compare outbound connections, set `transport` under `[experiment]`.
+### Comparison transports
+
+To compare outbound connections, set `transport` under `[experiment]` in `sukima`'s configuration file.
 
 | `transport` | Outbound TCP | DNS by default |
 | --- | --- | --- |
@@ -104,8 +106,18 @@ To compare outbound connections, set `transport` under `[experiment]`.
 
 Set `resolver = "system"` to use the host's resolver with any transport.
 
-For `netns`, give an existing namespace's name or absolute path. For `vrf`, give the VRF master device name.
-If you also forward ports, use a separate IP address for the namespace or VRF.
+This example sends outbound TCP and DNS queries through an existing network namespace named `lab`.
+
+```toml
+[experiment]
+transport = "netns"
+netns = "lab"
+```
+
+- `netns` accepts a name or an absolute path. Entering the namespace requires `CAP_SYS_ADMIN`.
+- For `transport = "vrf"`, set `vrf` to the VRF master device name.
+- With the default resolver, set `dns` at the top level. Otherwise `sukima` reads the host's `resolv.conf` at startup and may pick servers unreachable from the namespace or VRF.
+- If you also use `[[forward]]`, give the namespace or VRF a separate IP address. Otherwise XDP may divert replies to `sukima`'s userspace stack before they reach the kernel.
 
 ## Workspace layout
 

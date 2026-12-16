@@ -2,9 +2,9 @@
 
 use std::{
     fs::File,
-    io,
+    io::{self, Write as _},
     os::fd::AsRawFd,
-    path::{Component, Path},
+    path::Path,
 };
 
 use anyhow::Context as _;
@@ -16,25 +16,17 @@ pub(super) struct Namespace {
 }
 
 impl Namespace {
-    pub(super) fn open(name: &Path) -> anyhow::Result<Self> {
-        let path = if name.is_absolute() {
-            name.to_owned()
-        } else if matches!(
-            name.components().collect::<Vec<_>>().as_slice(),
-            [Component::Normal(_)]
-        ) {
-            Path::new("/run/netns").join(name)
-        } else {
-            anyhow::bail!(
-                "expected a namespace name or absolute path, got {}",
-                name.display()
-            );
-        };
-        Ok(Self {
-            target: File::open(&path)
+    pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
+        let ns = Self {
+            target: File::open(path)
                 .with_context(|| format!("open network namespace {}", path.display()))?,
             original: File::open("/proc/thread-self/ns/net")?,
-        })
+        };
+        // Opening the file alone does not establish that setns is allowed.
+        ns.socket(Type::STREAM, Protocol::TCP).with_context(|| {
+            format!("create TCP socket in network namespace {}", path.display())
+        })?;
+        Ok(ns)
     }
 
     pub(super) fn socket(&self, kind: Type, protocol: Protocol) -> io::Result<Socket> {
@@ -43,7 +35,11 @@ impl Namespace {
         enter(&self.target)?;
         let socket = Socket::new(Domain::IPV4, kind, Some(protocol));
         if let Err(error) = enter(&self.original) {
-            eprintln!("cannot restore original network namespace: {error}");
+            // A failed diagnostic must not panic before we abort.
+            let _ = writeln!(
+                io::stderr(),
+                "cannot restore original network namespace: {error}"
+            );
             std::process::abort();
         }
         socket
@@ -56,4 +52,15 @@ fn enter(ns: &File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Namespace;
+
+    #[test]
+    fn open_rejects_a_regular_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(Namespace::open(file.path()).is_err());
+    }
 }

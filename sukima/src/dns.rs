@@ -12,7 +12,7 @@ use std::{
 
 use compio::{
     buf::{BufResult, IoBuf, IoBufMut},
-    time,
+    net as kernel, time,
 };
 use smoltcp::wire::{
     self, DnsFlags, DnsOpcode, DnsPacket, DnsQueryType, DnsQuestion, DnsRcode, DnsRecord,
@@ -52,6 +52,21 @@ impl Socket for UdpSocket {
     async fn recv_from<B: IoBufMut>(&self, buf: B) -> BufResult<(usize, SocketAddr), B> {
         let BufResult(result, buf) = UdpSocket::recv_from(self, buf).await;
         BufResult(result.map(|(n, from)| (n, from.into())), buf)
+    }
+}
+
+// The resolver opens a fresh socket for each attempt. Connect it to that
+// attempt's server so the kernel also filters replies by peer.
+impl Socket for kernel::UdpSocket {
+    async fn send_to<T: IoBuf>(&self, buf: T, to: SocketAddrV4) -> BufResult<usize, T> {
+        if let Err(e) = self.connect(to).await {
+            return BufResult(Err(e), buf);
+        }
+        self.send(buf).await
+    }
+
+    async fn recv_from<B: IoBufMut>(&self, buf: B) -> BufResult<(usize, SocketAddr), B> {
+        self.recv_from(buf).await
     }
 }
 
