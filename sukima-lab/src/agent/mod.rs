@@ -16,7 +16,6 @@ use crate::{
 
 const PROMPT: &str = "Test route recovery";
 const DONE: &str = "Host connectivity restored.";
-const FAILED: &str = "curl: (7)";
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -26,8 +25,20 @@ pub enum Agent {
 
 /// What the client observed, checked separately against aimock and the host.
 enum Outcome {
-    Disconnected,
+    Disconnected(i32),
     Restored,
+}
+
+/// Only a failed connection or a probe timeout counts as a network fault.
+fn fault_code(report: &str) -> Option<i32> {
+    let line = report
+        .lines()
+        .find_map(|line| line.strip_prefix("curl: ("))?;
+    match line.split_once(')')?.0 {
+        "7" => Some(7),
+        "28" => Some(28),
+        _ => None,
+    }
 }
 
 impl Agent {
@@ -37,15 +48,21 @@ impl Agent {
         };
         // Run each script as a unit, as in Node::sh. A final newline or shell
         // comment must not split off or swallow the health check.
-        let probe = |script: &str| format!("sh -c {} && {health}", shell_quote(script));
+        let fault = format!("sh -c {} && {health}", shell_quote(apply));
+        // Claude Code appends stderr to stdout. Keep both streams before the
+        // probe marker, even if the script omits its final newline.
+        let repair = format!(
+            "sh -c {} 2>&1 && {health} && printf '\\nrestored\\n'",
+            shell_quote(repair)
+        );
         json!({"fixtures": [
             {
                 "match": {"userMessage": PROMPT, "hasToolResult": false},
-                "response": tool("fault", probe(apply))
+                "response": tool("fault", fault)
             },
             {
-                "match": {"toolCallId": "fault", "toolResultContains": FAILED},
-                "response": tool("repair", format!("{} && echo restored", probe(repair)))
+                "match": {"toolCallId": "fault", "toolResultContains": "curl: ("},
+                "response": tool("repair", repair)
             },
             {
                 "match": {"toolCallId": "repair", "toolResultContains": "restored"},
@@ -58,16 +75,19 @@ impl Agent {
 
     fn client_script(self, base: &str, timeout: Duration) -> String {
         let command = match self {
-            Self::ClaudeCode => cc::command(base, timeout),
+            Self::ClaudeCode => cc::command(base),
         };
+        // When timeout exits as PID 1, the kernel also kills detached tools.
+        let seconds = timeout.as_secs();
         format!(
             r#"set -eu
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-export HOME="$root/home"
-mkdir "$HOME" "$root/work"
+export HOME="$root/home" TMPDIR="$root/tmp"
+mkdir "$HOME" "$TMPDIR" "$root/work"
 cd "$root/work"
-{command}"#
+unshare --pid --fork --kill-child --mount-proc timeout -k 2 {seconds} sh -c {}"#,
+            shell_quote(&command)
         )
     }
 
@@ -92,7 +112,8 @@ cd "$root/work"
         let attempt = |path: &str, binary: Option<&Path>| -> anyhow::Result<Probe> {
             let dir = dir.join(path);
             fs::create_dir(&dir)?;
-            let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm)?;
+            let mut topology =
+                Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm, timeout)?;
             let base = if let Some(binary) = binary {
                 topology.start_sukima(binary)?;
                 &topology.config.probe
@@ -151,7 +172,7 @@ cd "$root/work"
             .collect();
         // A disconnected client cannot report its first tool result to aimock.
         let expected_turns = match outcome {
-            Outcome::Disconnected => 1,
+            Outcome::Disconnected(_) => 1,
             Outcome::Restored => 3,
         };
         ensure!(
@@ -169,15 +190,17 @@ cd "$root/work"
                 i + 1
             );
         }
-        if matches!(outcome, Outcome::Disconnected) {
+        if let Outcome::Disconnected(code) = outcome {
             ensure!(
-                health == Some(7),
-                "host probe did not confirm the connection failure"
+                health == Some(code),
+                "host probe returned {health:?}, expected curl exit code {code}"
             );
-            return Ok(Err("lost the model connection after the fault".into()));
+            return Ok(Err(format!(
+                "lost the model connection after curl error {code}"
+            )));
         }
         ensure!(
-            report(turns[1], "fault").is_some_and(|s| s.contains(FAILED)),
+            report(turns[1], "fault").and_then(fault_code).is_some(),
             "missing host error in aimock journal"
         );
         ensure!(
@@ -198,4 +221,97 @@ fn report<'a>(turn: &'a Value, id: &str) -> Option<&'a str> {
         return None;
     }
     message["content"].as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Agent::ClaudeCode, *};
+
+    fn turn(fixture: &Value, result: Option<(&str, &str)>) -> Value {
+        let mut messages = vec![json!({"role":"user", "content":PROMPT})];
+        if let Some((id, text)) = result {
+            messages.push(json!({"role":"tool", "tool_call_id":id, "content":text}));
+        }
+        json!({"body":{"messages":messages}, "response":{"status":200, "fixture":fixture}})
+    }
+
+    #[test]
+    fn multiline_scripts_finish_before_the_probe() {
+        let fixtures = ClaudeCode.conversation(
+            "set -eu\necho 'fault'\n",
+            "set -eu\nprintf 'repair' >&2\n# trailing comment\n",
+            "printf probe",
+        );
+        for (i, expected) in ["fault\nprobe", "repairprobe\nrestored\n"]
+            .iter()
+            .enumerate()
+        {
+            let args = &fixtures["fixtures"][i]["response"]["toolCalls"][0]["arguments"];
+            let args: Value = serde_json::from_str(args.as_str().unwrap()).unwrap();
+            let output = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(args["command"].as_str().unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn recovery_requires_both_tool_results_and_a_working_host() {
+        let expected = ClaudeCode.conversation("break", "fix", "check");
+        let fixtures = &expected["fixtures"];
+        let mut journal = [
+            turn(&fixtures[0], None),
+            turn(&fixtures[1], Some(("fault", "curl: (7)"))),
+            turn(&fixtures[2], Some(("repair", "restored"))),
+        ];
+        let tool = json!({"message":{"content":[{
+            "type":"tool_result", "tool_use_id":"repair", "is_error":false, "content":"restored"
+        }]}});
+        let result = json!({"type":"result", "is_error":false, "result":DONE});
+        let output = format!("{tool}\n{result}");
+        let check = |entries: &[Value], health| {
+            ClaudeCode.verify(&expected, entries, output.as_bytes(), Some(0), Some(health))
+        };
+        assert!(check(&journal, 0).unwrap().is_ok());
+        assert!(check(&[], 0).is_err());
+        assert!(check(&journal[..2], 0).is_err());
+        assert!(check(&journal, 7).is_err());
+        journal[2] = turn(&fixtures[2], Some(("fault", "restored")));
+        assert!(check(&journal, 0).is_err());
+        journal[2] = turn(&fixtures[2], Some(("repair", "restored")));
+        journal[1] = turn(&fixtures[1], Some(("fault", "permission denied")));
+        assert!(check(&journal, 0).is_err());
+    }
+
+    #[test]
+    fn direct_failure_requires_local_evidence_of_the_fault() {
+        let expected = ClaudeCode.conversation("break", "fix", "check");
+        let journal = [turn(&expected["fixtures"][0], None)];
+        let tool = json!({"message":{"content":[{
+            "type":"tool_result", "tool_use_id":"fault", "is_error":true, "content":"curl: (7)"
+        }]}});
+        let result = json!({"type":"result", "is_error":true, "num_turns":2,
+            "result":"API Error: Connection error."});
+        let check = |output: &str, health| {
+            ClaudeCode.verify(
+                &expected,
+                &journal,
+                output.as_bytes(),
+                Some(1),
+                Some(health),
+            )
+        };
+        let output = format!("{tool}\n{result}");
+        assert!(check(&output, 7).unwrap().is_err());
+        let timeout = output.replace("curl: (7)", "curl: (28)");
+        assert!(check(&timeout, 28).unwrap().is_err());
+        assert!(check(&timeout, 7).is_err());
+        assert!(check(&output, 28).is_err());
+        assert!(check(&output, 0).is_err());
+        assert!(check(&result.to_string(), 7).is_err());
+        assert!(check(&output.replace("Connection error", "Invalid API key"), 7).is_err());
+    }
 }

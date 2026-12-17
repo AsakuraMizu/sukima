@@ -12,7 +12,7 @@ By default, [run.sh](run.sh) runs the default scenarios in every shared-kernel p
 
 ## Scenarios
 
-Give each `[[scenarios]]` entry a `name` that is unique in its plan and a `probe`. Plans without default scenarios require `--scenario`.
+Give each `[[scenarios]]` entry a `name` that is unique in its plan. Plans without default scenarios require `--scenario`.
 Three names are reserved for groups. `all` selects all non-comparison scenarios (including agents), `comparison` selects comparisons and `agent` selects agent sessions. A selection applies to every plan, and each name must match a scenario in at least one.
 
 | Field | Default | Purpose |
@@ -25,12 +25,12 @@ Three names are reserved for groups. `all` selects all non-comparison scenarios 
 | `prepare` | None | Shell script to run on the host before sukima starts. |
 | `config` | No overrides | [Override top-level keys](#configuration-overrides) in the generated `sukima.toml`. |
 | `dnsmasq` | Origin address record | Gateway dnsmasq arguments that replace the default record, e.g. for CNAMEs or a short TTL. |
-| `probe` | Required | curl arguments for the request through sukima, or the model API base URL for an agent. |
+| `probe` | Required for curl | curl arguments for the request through sukima. |
 | `concurrency` | `1` | Number of simultaneous requests per path. All must complete. |
 | `timeout_secs` | `3` | Timeout per request or agent session in seconds (at least 1). `--timeout` takes precedence. |
 | `comparison` | `false` | Check the channel before the fault and measure reachability afterwards. Restart sukima after the check to clear its DNS cache unless the case sets `warmup = true`. |
 | `in_flight` | `false` | Apply the fault after the first SSE delta and check both the ongoing reply and a new request. Requires `inbound` and `comparison` to be off. |
-| `agent` | None | Set to `"claude-code"` to run one [agent session](#agent-recovery) per path. Use an outbound HTTP scenario with `probe = "http://{listen}"` and both `comparison` and `in_flight` off. |
+| `agent` | None | Set to `"claude-code"` to run one [agent session](#agent-recovery) per path. The model API uses `http://{listen}` through sukima. Use an outbound HTTP scenario with both `comparison` and `in_flight` off. |
 
 ### Configuration overrides
 
@@ -72,7 +72,7 @@ The host uses `eth0` at `192.0.2.2/24` with gateway `192.0.2.1`. Inbound probes 
 
 Run `./sukima-lab/run.sh --scenario agent` to test agent recovery. The lab skips [agent.toml](plans/agent.toml) by default.
 
-The lab runs the same conversation twice against a local aimock using a dummy API key, once directly and once through sukima. Each session has its own host, home and working directory. Only model API requests go through sukima, so commands run by the agent still see the host's network failure.
+The lab runs the same conversation twice against a local aimock using a dummy API key, once directly and once through sukima. Each session has its own host, PID namespace, home, working directory and temporary directory. Only model API requests go through sukima, so commands run by the agent still see the host's network failure.
 
 The `agent-reverse-tcp` scenario selects Claude Code with `agent = "claude-code"`. After the agent deletes the default route, the direct session loses contact with aimock. Through sukima, the agent reports the curl error, receives the repair command and reports a successful probe.
 
@@ -82,11 +82,11 @@ The lab checks the conversation in aimock's journal and independently verifies c
 
 Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). It checks a baseline, changes `net.core.netdev_max_backlog` and cycles the virtio NIC. After the link cycle removes the default route, only the request through sukima should complete.
 
-- Pass `--vm` first. With no plan files, it selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
+- With no plan files, `--vm` selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
 - Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway scripts still share the Docker host's kernel.**
-- To run other plans in a VM, name them explicitly and select outbound curl scenarios without `comparison` or a `{netns}` placeholder. For example, `./sukima-lab/run.sh --vm sukima-lab/plans/matrix.toml --scenario reverse-tcp`.
+- To run other plans in a VM, name them explicitly and select outbound curl scenarios without `comparison` or a `{netns}` placeholder. VM hosts support only the `sukima` and `kernel` transports. For example, `./sukima-lab/run.sh --vm sukima-lab/plans/matrix.toml --scenario reverse-tcp`.
 
-The image build downloads QEMU and an Ubuntu kernel. Tests run offline with software emulation. Each run boots a fresh diskless guest with one NIC connected by TAP to its gateway. Commands and logs use the serial port and a virtio-9p share of the run directory.
+The image build downloads QEMU and an Ubuntu kernel. Tests run offline. QEMU tries KVM first and falls back to software emulation (TCG) if KVM is unavailable. Each run boots a fresh diskless guest with one NIC connected by TAP to its gateway. Commands and logs use the serial port and a virtio-9p share of the run directory.
 
 On failure or Ctrl-C, the guest is discarded. Check `console.log` for boot messages, `qemu.log` for emulator errors and `control/` for the boot ID, interfaces, scripts and command results.
 

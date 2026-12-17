@@ -21,6 +21,7 @@ use crate::case::shell_path;
 
 pub struct Guest {
     control: PathBuf,
+    command_timeout: Duration,
     qemu: Mutex<Child>,
     next: AtomicU64,
 }
@@ -28,7 +29,12 @@ pub struct Guest {
 impl Guest {
     /// Run QEMU in the gateway's network namespace. Its only NIC is the
     /// gateway's eth0 TAP, with no QEMU network setup or teardown scripts.
-    pub fn boot(dir: &Path, namespace: &str, queues: u8) -> anyhow::Result<Self> {
+    pub fn boot(
+        dir: &Path,
+        namespace: &str,
+        queues: u8,
+        probe_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         let control = dir.join("control");
         fs::create_dir(&control)?;
         fs::write(
@@ -53,9 +59,8 @@ impl Guest {
             .replace(',', ",,");
         let child = Command::new("ip")
             .args(["netns", "exec", namespace, binary])
-            .args([
-                "-machine", machine, "-cpu", "max", "-accel", "tcg", "-m", "768",
-            ])
+            .args(["-machine", machine, "-cpu", "max", "-m", "768"])
+            .args(["-accel", "kvm", "-accel", "tcg"])
             .args([
                 "-nodefaults",
                 "-no-reboot",
@@ -88,6 +93,11 @@ impl Guest {
             .context("start QEMU")?;
         let guest = Self {
             control,
+            // Allow time for curl to report its own timeout and for the guest
+            // to publish the result. Keep the full budget for setup scripts.
+            command_timeout: probe_timeout
+                .saturating_add(Duration::from_secs(10))
+                .max(Duration::from_secs(120)),
             qemu: Mutex::new(child),
             next: AtomicU64::new(0),
         };
@@ -95,39 +105,46 @@ impl Guest {
         Ok(guest)
     }
 
-    /// The guest and all its processes are discarded together. Open the log
-    /// before forking so the runner can immediately poll it for readiness.
-    pub fn start_sukima(&self, config: &Path, log: &Path, filter: &str) -> anyhow::Result<u32> {
-        let output = self.sh(&format!(
-            "exec 3>{}\nRUST_LOG={filter} /bin/sukima {} >&3 2>&1 & echo $!",
-            shell_path(log),
-            shell_path(config)
-        ))?;
-        ensure!(
-            output.status.success(),
-            "start guest sukima: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)?
+    /// Run sukima as a foreground command so the guest reaps it and records
+    /// its exit status in sukima.done. Each guest starts sukima only once.
+    pub fn start_sukima(&self, config: &Path, log: &Path, filter: &str) -> anyhow::Result<()> {
+        fs::File::create(log)?;
+        self.submit(
+            "sukima",
+            &format!(
+                "echo $$ >sukima.pid\nRUST_LOG={filter} exec /bin/sukima {} >{} 2>&1",
+                shell_path(config),
+                shell_path(log)
+            ),
+        )
+    }
+
+    /// The PID is written before exec, so it is available once sukima listens.
+    pub fn sukima_pid(&self) -> anyhow::Result<u32> {
+        fs::read_to_string(self.control.join("sukima.pid"))?
             .trim()
             .parse()
             .context("read guest sukima PID")
     }
 
+    pub fn check_sukima(&self) -> anyhow::Result<()> {
+        self.check_qemu()?;
+        let done = self.control.join("sukima.done");
+        if done.try_exists()? {
+            let code = fs::read_to_string(done)?;
+            bail!("guest sukima exited with status {}", code.trim());
+        }
+        Ok(())
+    }
+
     /// Direct and proxied requests can run at the same time. Serialize only
     /// the notification, then wait for each command's own completion file.
     pub fn sh(&self, script: &str) -> anyhow::Result<Output> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let path = self.control.join(id.to_string());
-        fs::write(path.with_extension("sh"), script)?;
-        let mut child = self.qemu.lock().unwrap();
-        writeln!(
-            child.stdin.as_mut().context("guest serial port closed")?,
-            "{id}"
-        )?;
-        drop(child);
+        let id = self.next.fetch_add(1, Ordering::Relaxed).to_string();
+        self.submit(&id, script)?;
+        let path = self.control.join(id);
         let done = path.with_extension("done");
-        self.wait_for(&done, Duration::from_secs(120))?;
+        self.wait_for(&done, self.command_timeout)?;
         let code: i32 = fs::read_to_string(done)?.trim().parse()?;
         Ok(Output {
             status: ExitStatus::from_raw(code << 8),
@@ -136,14 +153,29 @@ impl Guest {
         })
     }
 
+    fn submit(&self, id: &str, script: &str) -> anyhow::Result<()> {
+        fs::write(self.control.join(format!("{id}.sh")), script)?;
+        let mut child = self.qemu.lock().unwrap();
+        writeln!(
+            child.stdin.as_mut().context("guest serial port closed")?,
+            "{id}"
+        )?;
+        Ok(())
+    }
+
+    fn check_qemu(&self) -> anyhow::Result<()> {
+        if let Some(status) = self.qemu.lock().unwrap().try_wait()? {
+            bail!("QEMU exited with {status}, see qemu.log and console.log");
+        }
+        Ok(())
+    }
+
     fn wait_for(&self, path: &Path, timeout: Duration) -> anyhow::Result<()> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
         while !path.try_exists()? {
-            if let Some(status) = self.qemu.lock().unwrap().try_wait()? {
-                bail!("QEMU exited with {status}, see qemu.log and console.log");
-            }
+            self.check_qemu()?;
             ensure!(
-                Instant::now() < deadline,
+                start.elapsed() < timeout,
                 "guest timed out waiting for {}",
                 path.display()
             );

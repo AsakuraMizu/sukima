@@ -9,7 +9,6 @@ timeout_secs = 20
 prepare = """
 set -eu
 test "$(ls /sys/class/net | wc -l)" -eq 2
-cat /proc/sys/net/core/netdev_max_backlog > /lab/control/backlog-before
 """
 
 [[cases]]

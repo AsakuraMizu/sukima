@@ -145,10 +145,10 @@ pub struct Scenario {
     /// sukima's forwarded port and directly on the host's address.
     #[serde(default)]
     pub inbound: bool,
-    /// curl arguments or the agent's model API base URL. `{listen}` and
+    /// curl arguments. Agents default to `http://{listen}`. `{listen}` and
     /// `{socket}` stand for sukima's TCP and unix socket endpoints,
     /// `{forward}` for its forwarded endpoint.
-    pub probe: String,
+    pub probe: Option<String>,
     /// Requests sent at once on each path. All must complete.
     #[serde(default = "one")]
     concurrency: NonZeroUsize,
@@ -207,18 +207,14 @@ impl Scenario {
         }
         // Catch invalid placeholders before creating any nodes.
         let config = RunConfig::new(self, "c0", Path::new("."))?;
-        if self.agent.is_some() {
-            if self.inbound
+        if self.agent.is_some()
+            && (self.inbound
                 || self.in_flight
                 || self.comparison
                 || self.concurrency.get() != 1
-                || config.upstream.tls
-            {
-                bail!("agent requires an outbound HTTP scenario with a single client");
-            }
-            if self.probe != "http://{listen}" {
-                bail!("agent requires the reverse proxy base URL http://{{listen}}");
-            }
+                || config.upstream.tls)
+        {
+            bail!("agent requires an outbound HTTP scenario with a single client");
         }
         Ok(())
     }
@@ -236,6 +232,14 @@ impl Scenario {
     /// Check only the selected scenarios for guest support. Other scenarios
     /// in the same file may require a host network namespace.
     pub fn check_vm(&self) -> anyhow::Result<()> {
+        if let Some(transport) = self
+            .config
+            .get("experiment")
+            .and_then(|e| e.get("transport"))
+            && !matches!(transport.as_str(), Some("sukima" | "kernel"))
+        {
+            bail!("VM hosts do not support experiment.transport = {transport}");
+        }
         let config = RunConfig::new(self, "c0", Path::new("."))?;
         if self.inbound || self.agent.is_some() || self.comparison || config.netns.is_some() {
             bail!(
@@ -369,7 +373,8 @@ impl Case {
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm)?;
+        let mut topology =
+            Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm, timeout)?;
         topology.start_sukima(&env.sukima)?;
         let cacert = topology
             .ca()

@@ -91,7 +91,7 @@ Useful flags:
 - `<plan>...`: run only these plan files from [`sukima-lab/plans/`](sukima-lab/plans/).
 - `--scenario <name>` (repeatable): select scenarios by name instead of each plan's defaults (in [`matrix.toml`](sukima-lab/plans/matrix.toml): `reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios, `--scenario comparison` for comparisons, or `--scenario agent` for [agent recovery](sukima-lab/README.md#agent-recovery).
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
-- `--vm` (pass first): run each host in a fresh VM to test global kernel settings and NIC drivers.
+- `--vm`: run each host in a fresh VM to test global kernel settings and NIC drivers.
 - `-j <n>`: parallel runs (default: `16`, or `2` with `--vm`).
 - `--timeout <secs>`: per-probe timeout (default: `3` unless the scenario specifies a timeout).
 

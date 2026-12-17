@@ -33,7 +33,7 @@ struct Args {
     /// Plan files with scenarios and cases. Omit for every plan in
     /// `sukima-lab/plans` for the selected backend.
     plans: Vec<PathBuf>,
-    /// Boot a separate QEMU guest for each run. Pass first to run.sh.
+    /// Boot a separate QEMU guest for each run.
     #[arg(long)]
     vm: bool,
     /// Select a scenario by name or group: `all` (non-comparison scenarios),
@@ -77,7 +77,7 @@ fn main() -> anyhow::Result<ExitCode> {
         timeout_secs,
     } = Args::parse();
     if vm && !Path::new("/opt/vm/kernel").is_file() {
-        bail!("pass --vm first to ./sukima-lab/run.sh");
+        bail!("VM hosts require the VM image built by ./sukima-lab/run.sh --vm");
     }
     let discover = paths.is_empty();
     if discover {

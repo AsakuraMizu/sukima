@@ -26,13 +26,15 @@ Key invariants to preserve:
 - Always run `cargo build` before `./sukima-lab/run.sh`; the script executes prebuilt binaries from `target/debug/` and does not compile.
 - Match verification to the change:
   - `sukima` or `sukima-ebpf` changes: `cargo build`, `cargo clippy --all-targets`, `cargo test`, `cargo test -p sukima-ebpf --lib`, and `./sukima-lab/run.sh`.
-  - `sukima/src/ingress/` or `sukima-lab/` changes: run `./sukima-lab/run.sh --scenario all` for regression coverage across every plan.
+  - `sukima/src/ingress/` or `sukima-lab/` changes: run `./sukima-lab/run.sh --scenario all` for all non-comparison scenarios on the shared kernel, including agent recovery.
+  - Changes affecting VM hosts: also run `./sukima-lab/run.sh --vm`.
   - Changes affecting comparison scenarios: also run `./sukima-lab/run.sh --scenario comparison` and inspect the measured outcomes.
   - Documentation-only changes do not require running the lab.
 
 ### `sukima-lab` rules
 
 - The current netns backend executes runs in parallel inside a single shared-kernel container. Do not modify host-global state (non-namespaced sysctls, kernel modules, global bridges) in netns-backed cases, and suffix any temporary namespace created by an `apply` script with `$$`.
+- Mark plans that change global kernel state with `requires_vm = true` at the top of the file. Only the host runs in a guest. Gateway scripts still share the Docker host's kernel.
 - When running an ad-hoc Docker container command with a timeout, place `timeout` inside the container rather than wrapping `docker run`, so a timeout cannot leave a privileged container running.
 
 ## Commits

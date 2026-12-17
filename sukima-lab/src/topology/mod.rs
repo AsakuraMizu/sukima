@@ -128,6 +128,7 @@ impl Topology {
         fixtures: &Path,
         scenario: &Scenario,
         vm: bool,
+        probe_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let config = RunConfig::new(scenario, prefix, &dir)?;
         let netns = config.netns.clone().map(Node::create).transpose()?;
@@ -136,7 +137,7 @@ impl Topology {
             gw.run("ip tuntap add name eth0 mode tap multi_queue")?;
             Node {
                 ns: format!("{prefix}-guest"),
-                guest: Some(Guest::boot(&dir, &gw.ns, HOST_QUEUES)?),
+                guest: Some(Guest::boot(&dir, &gw.ns, HOST_QUEUES, probe_timeout)?),
                 sukima_pid: None,
             }
         } else {
@@ -389,8 +390,13 @@ impl Topology {
                 && forwarding.as_ref().is_none_or(|line| text.contains(line)))
         };
         if let Some(guest) = &self.host.guest {
-            self.host.sukima_pid = Some(guest.start_sukima(&config, &log, LOG_FILTER)?);
-            return wait("sukima to listen", listening);
+            guest.start_sukima(&config, &log, LOG_FILTER)?;
+            wait("sukima to listen", || {
+                guest.check_sukima()?;
+                listening()
+            })?;
+            self.host.sukima_pid = Some(guest.sukima_pid()?);
+            return Ok(());
         }
         let binary = binary.to_str().context("sukima path is not UTF-8")?;
         let config = config.to_str().context("config path is not UTF-8")?;
@@ -423,8 +429,7 @@ impl Topology {
     /// Fails if sukima has exited since it started.
     pub fn check_sukima(&mut self) -> anyhow::Result<()> {
         if let Some(guest) = &self.host.guest {
-            let pid = self.host.sukima_pid.context("missing guest sukima PID")?;
-            check(guest.sh(&format!("kill -0 {pid}"))?, "check guest sukima")?;
+            guest.check_sukima()?;
         }
         if let Some(child) = &mut self.sukima
             && let Some(status) = child.try_wait()?

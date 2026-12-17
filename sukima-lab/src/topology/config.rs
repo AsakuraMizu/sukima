@@ -80,7 +80,12 @@ impl RunConfig {
             Ok(text)
         };
         let upstream = scenario.upstream(&mut expand)?;
-        let probe = expand(&scenario.probe)?;
+        let probe = match (scenario.agent, scenario.probe.as_deref()) {
+            (Some(_), None | Some("http://{listen}")) => expand("http://{listen}")?,
+            (Some(_), _) => bail!("agent requires the reverse proxy base URL http://{{listen}}"),
+            (None, Some(args)) => expand(args)?,
+            (None, None) => bail!("missing curl probe"),
+        };
         let prepare = scenario.prepare.as_deref().map(&mut expand).transpose()?;
         let dnsmasq = scenario
             .dnsmasq

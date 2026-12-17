@@ -2,7 +2,6 @@
 [[scenarios]]
 name = "agent-reverse-tcp"
 agent = "claude-code"
-probe = "http://{listen}"
 timeout_secs = 20
 
 [[cases]]
