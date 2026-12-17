@@ -1,0 +1,20 @@
+# Parallel runs must have separate Unix sockets, DNS records and upstreams.
+[[scenarios]]
+name = "custom-http"
+default = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+upstream = "http://api.test:8080"
+
+[[scenarios]]
+name = "custom-https"
+default = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+upstream = "https://{prefix}.tls.test:8443"
+in_flight = true
+
+[[cases]]
+name = "baseline"
+
+[[cases]]
+name = "resolver-unreachable"
+apply = "echo nameserver 203.0.113.1 > /etc/resolv.conf"

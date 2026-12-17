@@ -13,9 +13,12 @@
 //! to: 2222 on 192.0.2.10, or on a shared address the top of the shared ports
 //! on 192.0.2.2. The origin is then the client.
 
+mod config;
+
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddrV4},
+    os::unix::fs::FileTypeExt as _,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -27,6 +30,9 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose,
 };
+
+pub use self::config::RunConfig;
+use crate::case::{BODY_SIZE, Scenario, shell_path, shell_quote};
 
 /// The certificate of the CA that issued the origin's, in the case directory.
 const ORIGIN_CA: &str = "ca.pem";
@@ -57,11 +63,13 @@ pub const LOCAL_SERVICE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8
 const _: () =
     assert!(LOCAL_SERVICE.port() < SHARED_PORTS.0 || LOCAL_SERVICE.port() > SHARED_PORTS.1);
 /// sukima's TCP endpoint in the host.
-pub const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
+const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
 /// sukima's log in the case directory.
 pub const SUKIMA_LOG: &str = "sukima.log";
 /// How long services may take to come up.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Limit process starts if a preflight queue stays busy.
+const MAX_XDP_RETRIES: usize = 8;
 /// Proxy settings the container may inherit, as Docker passes on the client's.
 /// The lab's network is closed, and every request names its own proxy if it
 /// uses one.
@@ -76,31 +84,19 @@ const PROXY_VARIABLES: [&str; 8] = [
     "NO_PROXY",
 ];
 
-/// What the origin serves the model API mock over.
-#[derive(Clone, Copy)]
-pub enum Origin {
-    /// Plain http on port 80.
-    Http,
-    /// https on port 443, with a certificate from a CA made for the run.
-    Https,
-}
-
 pub struct Topology {
     dir: PathBuf,
-    /// sukima's unix socket endpoint, kept in `/tmp` so deep repository paths
-    /// do not exceed `SUN_LEN`.
-    socket: PathBuf,
+    pub config: RunConfig,
     /// The certificate of the CA that issued the origin's, for an https
     /// origin.
     ca: Option<PathBuf>,
-    /// Whether sukima shares the host's address.
-    shared: bool,
-    /// Whether the host runs [`LOCAL_SERVICE`] and sukima forwards to it.
-    inbound: bool,
     /// Killed before the namespaces are deleted, so none keeps a namespace
     /// alive.
     children: Vec<Child>,
+    sukima: Option<Child>,
     pub host: Node,
+    // Keep the optional namespace alive for the entire run.
+    _netns: Option<Node>,
     gw: Node,
     pub origin: Node,
 }
@@ -109,11 +105,12 @@ pub struct Topology {
 /// same `sh` and `spawn`.
 pub struct Node {
     ns: String,
+    sukima_pid: Option<u32>,
 }
 
 impl Topology {
     /// Builds the namespaces, links and services, and waits until the host
-    /// reaches the origin by name over what `origin` says, and for `inbound`
+    /// reaches the origin by name at its URL, and for `inbound`
     /// runs its [`LOCAL_SERVICE`]. `fixtures` holds the replies of both model
     /// API mocks; `dir`, which must exist, receives configs, certificates and
     /// logs.
@@ -121,18 +118,18 @@ impl Topology {
         prefix: &str,
         dir: PathBuf,
         fixtures: &Path,
-        origin: Origin,
-        shared: bool,
-        inbound: bool,
+        scenario: &Scenario,
     ) -> anyhow::Result<Self> {
+        let config = RunConfig::new(scenario, prefix, &dir)?;
+        let netns = config.netns.clone().map(Node::create).transpose()?;
         let mut topology = Self {
             dir,
-            socket: PathBuf::from(format!("/tmp/sukima-{}-{prefix}.sock", std::process::id())),
+            config,
             ca: None,
-            shared,
-            inbound,
             children: vec![],
+            sukima: None,
             host: Node::create(format!("{prefix}-host"))?,
+            _netns: netns,
             gw: Node::create(format!("{prefix}-gw"))?,
             origin: Node::create(format!("{prefix}-origin"))?,
         };
@@ -144,7 +141,7 @@ impl Topology {
             "ip link set lo up && ip link set eth0 up && ip addr add {HOST_IP}/24 dev eth0 && ip \
              route add default via 192.0.2.1"
         ))?;
-        if shared {
+        if scenario.shared {
             // Reserve before even the readiness check can allocate a port.
             let (first, last) = SHARED_PORTS;
             t.host.run(&format!(
@@ -161,20 +158,25 @@ impl Topology {
              net.ipv4.ip_forward=1",
         )?;
         let pid_file = format!("--pid-file={}", t.dir.join("dnsmasq.pid").display());
-        let dnsmasq = t.gw.spawn(
-            &[
-                "dnsmasq",
-                "--keep-in-foreground",
-                "--conf-file=/dev/null",
-                "--no-resolv",
-                "--no-hosts",
-                "--bind-interfaces",
-                "--listen-address=192.0.2.1",
-                "--address=/example.com/198.51.100.2",
-                &pid_file,
-            ],
-            &t.dir.join("dnsmasq.log"),
-        )?;
+        let mut dns_args = vec![
+            "dnsmasq",
+            "--keep-in-foreground",
+            "--conf-file=/dev/null",
+            "--no-resolv",
+            "--no-hosts",
+            "--bind-interfaces",
+            "--listen-address=192.0.2.1",
+            "--log-queries",
+            "--log-facility=-",
+            &pid_file,
+        ];
+        let dns_record = format!("--address=/{}/198.51.100.2", t.config.upstream.host);
+        if let Some(args) = &t.config.dnsmasq {
+            dns_args.extend(args.iter().map(String::as_str));
+        } else {
+            dns_args.push(&dns_record);
+        }
+        let dnsmasq = t.gw.spawn(&dns_args, &t.dir.join("dnsmasq.log"))?;
         t.children.push(dnsmasq);
 
         t.origin.run(
@@ -183,55 +185,74 @@ impl Topology {
         )?;
         // Behind the TLS terminator, the mock listens only on the origin's
         // loopback, so no request reaches it over plaintext.
-        let mock_address = match origin {
-            Origin::Http => "198.51.100.2",
-            Origin::Https => "127.0.0.1",
+        let (mock_address, mock_port) = if t.config.upstream.tls {
+            ("127.0.0.1", 80)
+        } else {
+            ("198.51.100.2", t.config.upstream.port)
         };
+        let mock_port = mock_port.to_string();
         let fixtures = fixtures.to_str().context("fixtures path is not UTF-8")?;
-        let mock = t.origin.spawn(
-            &[
+        if let Some(prepare) = &t.config.prepare {
+            t.host.run(prepare).context("prepare host topology")?;
+        }
+        let origin_script = t.dir.join("stream-origin.mjs");
+        let release = t.dir.join("release");
+        let body_size = BODY_SIZE.to_string();
+        let args = if scenario.in_flight {
+            fs::write(&origin_script, include_str!("../stream-origin.mjs"))?;
+            vec![
+                "node",
+                origin_script.to_str().context("origin path")?,
+                release.to_str().context("release path")?,
+                mock_address,
+                &body_size,
+                &mock_port,
+            ]
+        } else {
+            vec![
                 "llmock",
                 "--host",
                 mock_address,
                 "--port",
-                "80",
+                &mock_port,
                 "--fixtures",
                 fixtures,
                 "--validate-on-load",
                 "--log-level",
                 "warn",
-            ],
-            &t.dir.join("origin.log"),
-        )?;
+            ]
+        };
+        let mock = t.origin.spawn(&args, &t.dir.join("origin.log"))?;
         t.children.push(mock);
 
-        match origin {
-            Origin::Http => wait("the origin to answer by name over http", || {
-                Ok(t.host
-                    .sh("curl -sf -o /dev/null -m 1 http://example.com/health")?
-                    .status
-                    .success())
-            })?,
-            Origin::Https => t.serve_https()?,
+        if t.config.upstream.tls {
+            t.serve_https()?;
         }
-        if inbound {
+        let ca = t
+            .ca()
+            .map(|path| format!(" --cacert {}", shell_path(path)))
+            .unwrap_or_default();
+        let health = format!(
+            "curl -sSf -o /dev/null -m 1{ca} {}/health",
+            shell_quote(&t.config.upstream.url)
+        );
+        // The certificate may be wrong as well as the terminator late, so the
+        // last attempt's error, the first line of curl's, says which.
+        let mut error = String::new();
+        wait("the origin to answer by name", || {
+            let output = t.host.sh(&health)?;
+            error = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            Ok(output.status.success())
+        })
+        .map_err(|e| anyhow!("{e:#}: {error}"))?;
+        if scenario.inbound {
             t.serve_locally(fixtures)?;
         }
         Ok(topology)
-    }
-
-    /// Returns the path of sukima's unix socket endpoint.
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Returns sukima's forwarded endpoint, for inbound runs.
-    pub fn forward(&self) -> SocketAddrV4 {
-        if self.shared {
-            SocketAddrV4::new(HOST_IP, SHARED_FORWARD_PORT)
-        } else {
-            SocketAddrV4::new(SUKIMA_IP, FORWARD_PORT)
-        }
     }
 
     /// Returns the certificate of the CA that issued the origin's, for an
@@ -240,8 +261,7 @@ impl Topology {
         self.ca.as_deref()
     }
 
-    /// Serves the origin's mock over https on port 443 through a TLS
-    /// terminator, and waits until the host reaches it by name.
+    /// Serves the origin's mock through a TLS terminator.
     fn serve_https(&mut self) -> anyhow::Result<()> {
         // Waiting for the mock first keeps the terminator's log free of
         // refused connections.
@@ -252,10 +272,10 @@ impl Topology {
                 .status
                 .success())
         })?;
-        issue_origin_certificate(&self.dir)?;
+        issue_origin_certificate(&self.dir, &self.config.upstream.host)?;
         fs::write(
             self.dir.join(TLS_TERMINATOR),
-            include_str!("tls-terminator.js"),
+            include_str!("../tls-terminator.js"),
         )?;
         let path = |name: &str| {
             let path = self.dir.join(name);
@@ -264,13 +284,12 @@ impl Topology {
                 .with_context(|| format!("{} is not UTF-8", path.display()))
         };
         let (script, cert, key) = (path(TLS_TERMINATOR)?, path(ORIGIN_CERT)?, path(ORIGIN_KEY)?);
-        let ca = path(ORIGIN_CA)?;
         let terminator = self.origin.spawn(
             &[
                 "node",
                 &script,
                 "198.51.100.2",
-                "443",
+                &self.config.upstream.port.to_string(),
                 &cert,
                 &key,
                 "127.0.0.1",
@@ -280,18 +299,6 @@ impl Topology {
         )?;
         self.children.push(terminator);
 
-        // The certificate may be wrong as well as the terminator late, so the
-        // last attempt's error, the first line of curl's, says which.
-        let mut error = String::new();
-        wait("the origin to answer by name over https", || {
-            let output = self.host.sh(&format!(
-                "curl -sSf -o /dev/null -m 1 --cacert {ca} https://example.com/health"
-            ))?;
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error = stderr.lines().next().unwrap_or_default().to_owned();
-            Ok(output.status.success())
-        })
-        .map_err(|e| anyhow!("{e:#}: {error}"))?;
         self.ca = Some(self.dir.join(ORIGIN_CA));
         Ok(())
     }
@@ -325,55 +332,71 @@ impl Topology {
         })
     }
 
-    /// Starts sukima in the host, proxying to `upstream`, trusting the origin's
-    /// CA if it has one and, for inbound runs, forwarding
-    /// [`Topology::forward`] to [`LOCAL_SERVICE`], and waits until all its
-    /// endpoints accept requests.
-    pub fn start_sukima(&mut self, binary: &Path, upstream: &str) -> anyhow::Result<()> {
+    /// Starts sukima on the host and waits for the configured listeners.
+    /// A second start replaces the preflight process to clear its DNS cache.
+    pub fn start_sukima(&mut self, binary: &Path) -> anyhow::Result<()> {
+        let restarting = self.sukima.is_some();
+        if restarting {
+            self.stop_preflight()?;
+        }
         let config = self.dir.join("sukima.toml");
-        let addressing = if self.shared {
-            let (first, last) = SHARED_PORTS;
-            format!("address = \"{HOST_IP}/24\"\nshared-ports = [{first}, {last}]")
-        } else {
-            format!("address = \"{SUKIMA_IP}/24\"")
-        };
-        let mut text = format!(
-            r#"interface = "eth0"
-{addressing}
-gateway = "192.0.2.1"
-dns = ["192.0.2.1"]
-listen = "{SUKIMA_LISTEN}"
-socket = "{}"
-upstream = "{upstream}"
-"#,
-            self.socket.display()
-        );
-        let forwarding = format!(
-            "forwarding port {} to {LOCAL_SERVICE}",
-            self.forward().port()
-        );
-        if self.inbound {
-            let port = self.forward().port();
-            text += &format!("\n[[forward]]\nport = {port}\nto = \"{LOCAL_SERVICE}\"\n");
-        }
-        if let Some(ca) = &self.ca {
-            text += &format!("\n[experiment]\nupstream-ca = \"{}\"\n", ca.display());
-        }
-        fs::write(&config, text)?;
+        fs::write(&config, &self.config.toml)?;
+        let endpoints =
+            usize::from(self.config.listen.is_some()) + usize::from(self.config.socket.is_some());
+        let forwarding = self
+            .config
+            .forward
+            .map(|addr| format!("forwarding port {} to {LOCAL_SERVICE}", addr.port()));
         let log = self.dir.join(SUKIMA_LOG);
         let binary = binary.to_str().context("sukima path is not UTF-8")?;
         let config = config.to_str().context("config path is not UTF-8")?;
         let mut child = self.host.spawn(&[binary, config], &log)?;
+        let mut retries = 0;
         let ready = wait("sukima to listen", || {
             if let Some(status) = child.try_wait()? {
+                // AF_XDP queues can remain busy after waitpid. Retry only
+                // EBUSY from opening those sockets, within the same deadline.
+                let error = fs::read_to_string(&log)?;
+                if restarting
+                    && retries < MAX_XDP_RETRIES
+                    && error.contains("open AF_XDP sockets on ")
+                    && error.contains("(os error 16)")
+                {
+                    retries += 1;
+                    fs::rename(&log, self.dir.join(format!("xdp-busy-{retries}.log")))?;
+                    child = self.host.spawn(&[binary, config], &log)?;
+                    return Ok(false);
+                }
                 bail!("sukima exited with {status}");
             }
             let text = fs::read_to_string(&log)?;
-            Ok(text.matches("listening on").count() == 2
-                && (!self.inbound || text.contains(&forwarding)))
+            Ok(text.matches("listening on").count() >= endpoints
+                && forwarding.as_ref().is_none_or(|line| text.contains(line)))
         });
-        self.children.push(child);
+        self.host.sukima_pid = Some(child.id());
+        self.sukima = Some(child);
         ready
+    }
+
+    /// Preserve the preflight log and discard its process-local DNS cache.
+    fn stop_preflight(&mut self) -> anyhow::Result<()> {
+        let child = self.sukima.as_mut().context("no preflight process")?;
+        child.kill()?;
+        child.wait()?;
+        self.sukima = None;
+        self.host.sukima_pid = None;
+        // io_uring may still hold the listener after waitpid returns.
+        if let Some(addr) = self.config.listen {
+            let script = format!("ss -Hltn 'sport = :{}'", addr.port());
+            wait("preflight listener to close", || {
+                let output = self.host.sh(&script)?;
+                let closed = output.stdout.is_empty();
+                check(output, "check preflight listener")?;
+                Ok(closed)
+            })?;
+        }
+        fs::rename(self.dir.join(SUKIMA_LOG), self.dir.join("preflight.log"))?;
+        Ok(())
     }
 
     /// Runs a shell script in the gateway, failing on a non-zero exit.
@@ -384,11 +407,15 @@ upstream = "{upstream}"
 
 impl Drop for Topology {
     fn drop(&mut self) {
-        for child in &mut self.children {
+        for child in self.sukima.iter_mut().chain(&mut self.children) {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = fs::remove_file(&self.socket);
+        if let Some(path) = &self.config.socket
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+        {
+            let _ = fs::remove_file(path);
+        }
         let _ = fs::remove_dir_all(self.host.etc());
     }
 }
@@ -399,7 +426,10 @@ impl Node {
             Command::new("ip").args(["netns", "add", &ns]).output()?,
             "ip netns add",
         )?;
-        Ok(Self { ns })
+        Ok(Self {
+            ns,
+            sukima_pid: None,
+        })
     }
 
     /// Returns the directory of per-namespace files that `ip netns exec`
@@ -409,7 +439,7 @@ impl Node {
     }
 
     /// Runs a shell script in the namespace. `ip netns exec` also gives it the
-    /// namespace's /sys and /etc/netns/<ns>/resolv.conf.
+    /// namespace's `/sys` and `/etc/netns/<ns>/resolv.conf`.
     pub fn sh(&self, script: &str) -> anyhow::Result<Output> {
         self.exec()
             .args(["sh", "-c", script])
@@ -428,7 +458,7 @@ impl Node {
         let log = fs::File::create(log)?;
         self.exec()
             .args(args)
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", "info,sukima::dns=debug,sukima::network=debug")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -441,6 +471,9 @@ impl Node {
     fn exec(&self) -> Command {
         let mut command = Command::new("ip");
         command.args(["netns", "exec", &self.ns]);
+        if let Some(pid) = self.sukima_pid {
+            command.env("SUKIMA_PID", pid.to_string());
+        }
         for variable in PROXY_VARIABLES {
             command.env_remove(variable);
         }
@@ -473,9 +506,9 @@ fn link(id: &str, (a, a_name): (&Node, &str), (b, b_name): (&Node, &str)) -> any
     Ok(())
 }
 
-/// Writes a CA's certificate and one it issued for example.com, with that
+/// Writes a CA's certificate and one it issued for the upstream, with that
 /// one's key, into `dir`, shaped like those of a public CA and a web server.
-fn issue_origin_certificate(dir: &Path) -> anyhow::Result<()> {
+fn issue_origin_certificate(dir: &Path, host: &str) -> anyhow::Result<()> {
     let mut ca = CertificateParams::default();
     ca.distinguished_name
         .push(DnType::CommonName, "sukima-lab CA");
@@ -483,10 +516,8 @@ fn issue_origin_certificate(dir: &Path) -> anyhow::Result<()> {
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
 
-    let mut origin = CertificateParams::new(["example.com".to_owned()])?;
-    origin
-        .distinguished_name
-        .push(DnType::CommonName, "example.com");
+    let mut origin = CertificateParams::new([host.to_owned()])?;
+    origin.distinguished_name.push(DnType::CommonName, host);
     origin.is_ca = IsCa::ExplicitNoCa;
     origin.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     origin.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];

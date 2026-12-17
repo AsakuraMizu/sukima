@@ -1,27 +1,4 @@
-# The lab runs every case in each scenario it is given, the default ones if none. Each case breaks
-# something in the host's network after sukima is up, then sends a streaming model API request to
-# the origin both directly and through sukima, the way the scenario says. A run passes when the
-# request through sukima completes. The direct request checks the case itself: it must fail, unless
-# the case sets direct_reachable, true or in the scenarios listed; otherwise the run is invalid.
-# The host's interface is eth0, its address 192.0.2.2/24 and its gateway 192.0.2.1. The origin,
-# example.com, serves a model API mock over http on port 80. In scenarios with an https://
-# upstream, it serves the mock only over https on port 443, with a certificate from a CA the lab
-# makes for the run, and the mock itself listens only on the origin's loopback, so such a run
-# cannot pass over plaintext; sukima trusts the CA through [experiment] upstream-ca, and curl
-# through --cacert. In inbound scenarios, the origin is the client instead: it sends both requests
-# to the host, whose local service, a second mock on 127.0.0.1:8080, sukima forwards a port of its
-# own address to.
-# A shared scenario reserves ports in the host namespace and runs sukima on 192.0.2.2.
-
-# Scenarios: how the client reaches sukima. upstream is the origin's URL that sukima's reverse
-# proxy forwards to, http://example.com if not given; the direct request goes to the same endpoint.
-# inbound = true, instead of upstream, makes a scenario inbound; its direct request goes to the
-# local service's port on the host's address, 192.0.2.2:8080. probe holds the curl arguments that
-# send the request through sukima; {listen} and {socket} stand for sukima's TCP and unix socket
-# endpoints, {forward} for its forwarded endpoint: 192.0.2.10:2222, or with shared = true
-# 192.0.2.2:50127, the top of the shared ports, which alone reach sukima on the shared address.
-# concurrency is how many requests each path sends at once, 1 if not given; the path is reached
-# only if all complete. The lab runs in the default ones when given none.
+# See README.md for scenario and case fields, placeholders and results.
 
 [[scenarios]]
 name = "reverse-tcp"
@@ -79,10 +56,86 @@ inbound = true
 probe = "http://{forward}/v1/messages"
 concurrency = 16
 
-# Cases. known: why sukima is expected to lose the origin, a dependency it still shares with the
-# host; in the scenarios listed, or in all. Such a run is reported as known while sukima fails it,
-# and fails the lab once sukima passes it.
-# apply runs in the host; gw, if given, runs in the gateway right after it.
+# Compare the host TCP stack and system resolver over the same Unix socket entry point.
+[[scenarios]]
+name = "kernel-reverse-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+config = { listen = false, experiment = { transport = "kernel", resolver = "system" } }
+
+# Apply the fault between two deltas of the same reply.
+[[scenarios]]
+name = "stream-reverse-unix"
+in_flight = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+
+# For netns and VRF, the static scenarios bypass DNS, the system scenarios use the host resolver
+# and the dns scenarios send queries from the comparison interface.
+# Check dnsmasq.log in the run directory for the source of each query.
+[[scenarios]]
+name = "netns-static-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "sh sukima-lab/netns.sh {netns}"
+[scenarios.config.experiment]
+transport = "netns"
+netns = "{netns}"
+resolver = "system"
+[scenarios.config.hosts]
+"example.com" = "198.51.100.2"
+
+[[scenarios]]
+name = "netns-system-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "sh sukima-lab/netns.sh {netns}"
+[scenarios.config.experiment]
+transport = "netns"
+netns = "{netns}"
+resolver = "system"
+
+[[scenarios]]
+name = "netns-dns-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "sh sukima-lab/netns.sh {netns}"
+[scenarios.config.experiment]
+transport = "netns"
+netns = "{netns}"
+resolver = "sukima"
+
+# The VRF uses a macvlan interface so the direct probe keeps the host's routes.
+[[scenarios]]
+name = "vrf-static-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "sh sukima-lab/vrf.sh"
+[scenarios.config.experiment]
+transport = "vrf"
+vrf = "vrf7"
+resolver = "system"
+[scenarios.config.hosts]
+"example.com" = "198.51.100.2"
+
+[[scenarios]]
+name = "vrf-system-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "sh sukima-lab/vrf.sh"
+[scenarios.config.experiment]
+transport = "vrf"
+vrf = "vrf7"
+resolver = "system"
+
+[[scenarios]]
+name = "vrf-dns-unix"
+comparison = true
+probe = "--unix-socket {socket} http://localhost/v1/messages"
+prepare = "sh sukima-lab/vrf.sh"
+[scenarios.config.experiment]
+transport = "vrf"
+vrf = "vrf7"
+resolver = "sukima"
 
 [[cases]]
 name = "baseline"
@@ -112,12 +165,9 @@ gw = "ip addr add 192.0.2.54/24 dev eth0"
 
 [[cases]]
 name = "address-deleted-cold-gateway"
-apply = '''
-set -eu
 # Warm sukima's own mapping before the gateway stops answering requests.
-curl -sSf -o /dev/null -m 3 http://127.0.0.1:7890/health
-ip addr del 192.0.2.2/24 dev eth0
-'''
+warmup = true
+apply = "ip addr del 192.0.2.2/24 dev eth0"
 gw = '''
 set -eu
 # Probes must not preheat the return path. Flush both potential addresses:
@@ -130,12 +180,9 @@ test -z "$(ip -4 neigh show dev eth0)"
 
 [[cases]]
 name = "gateway-mac-changed"
-apply = '''
-set -eu
 # Cache the old MAC and silence the host.
-curl -sSf -o /dev/null -m 3 http://127.0.0.1:7890/health
-ip addr del 192.0.2.2/24 dev eth0
-'''
+warmup = true
+apply = "ip addr del 192.0.2.2/24 dev eth0"
 gw = '''
 set -eu
 # Preserve the return path across the MAC change. Only sukima's own probes
@@ -186,11 +233,11 @@ apply = "tc qdisc add dev eth0 root netem loss 100%"
 
 [[cases]]
 name = "tc-ingress-drop"
-apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 ingress matchall action drop"
+apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 ingress u32 match u32 0 0 action drop"
 
 [[cases]]
 name = "tc-egress-drop"
-apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 egress matchall action drop"
+apply = "tc qdisc add dev eth0 clsact && tc filter add dev eth0 egress u32 match u32 0 0 action drop"
 
 [[cases]]
 name = "mtu-1280"
@@ -215,14 +262,13 @@ ip link set eth0 up
 [[cases]]
 name = "interface-moved-while-frozen"
 apply = '''
-pid=$(ss -Hltnp 'sport = :7890' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
-kill -STOP $pid
+kill -STOP "$SUKIMA_PID"
 ip netns add away-$$
 ip link set eth0 netns away-$$
 ip -n away-$$ link set eth0 netns $$
 ip netns del away-$$
 ip link set eth0 up
-kill -CONT $pid
+kill -CONT "$SUKIMA_PID"
 '''
 
 [[cases]]

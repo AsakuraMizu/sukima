@@ -3,10 +3,12 @@
 //! disposable container (see run.sh).
 
 mod case;
+mod stream;
 mod topology;
 
 use std::{
     fmt, fs, io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -28,8 +30,8 @@ struct Args {
     /// Lab file with the scenarios and cases.
     #[arg(default_value = "sukima-lab/lab.toml")]
     file: PathBuf,
-    /// Run in this scenario, or in every one for `all`; may be repeated. The
-    /// default scenarios if not given.
+    /// Select a scenario by name, `all` for non-comparison scenarios, or
+    /// `comparison` for comparisons. Repeat to combine. Omit for defaults.
     #[arg(long)]
     scenario: Vec<String>,
     /// Only run cases whose name contains this.
@@ -38,9 +40,9 @@ struct Args {
     /// Runs at once.
     #[arg(short, long, default_value_t = 16)]
     jobs: usize,
-    /// Seconds a request may take before it counts as failed.
-    #[arg(long = "timeout", default_value_t = 3)]
-    timeout_secs: u64,
+    /// Per-request timeout in seconds (at least 1).
+    #[arg(long = "timeout")]
+    timeout_secs: Option<NonZeroU64>,
 }
 
 /// Parent of each run's config and log directory and of the results file,
@@ -74,7 +76,9 @@ fn main() -> anyhow::Result<ExitCode> {
         sukima: std::env::current_exe()?.with_file_name("sukima"),
         // Absolute, since some services change directory after starting.
         work: std::env::current_dir()?.join(WORK),
-        timeout: Duration::from_secs(args.timeout_secs),
+        timeout: args
+            .timeout_secs
+            .map(|secs| Duration::from_secs(secs.get())),
     };
     match fs::remove_dir_all(&env.work) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -148,7 +152,7 @@ fn run_all<'a>(
         drop(done_tx);
         for (done, (i, result)) in done_rx.iter().enumerate() {
             let (case, scenario) = runs[i];
-            let report = Report::new(case, scenario, result);
+            let report = Report::new(case, scenario, prefix(i), result);
             on_done(done + 1, &report);
             reports[i] = Some(report);
         }
@@ -186,6 +190,9 @@ fn print_details(case: &Case, scenario: &Scenario, report: &Report, dir: &Path) 
             _ => {
                 if let Err(reason) = &probes.sukima {
                     println!("  sukima: {reason}");
+                }
+                if let Some(Err(reason)) = &probes.in_flight {
+                    println!("  in-flight: {reason}");
                 }
             }
         }
@@ -233,7 +240,7 @@ impl Table {
 
     fn header(&self) {
         println!(
-            "{:pw$}  {:cw$}  {}direct  sukima  verdict",
+            "{:pw$}  {:cw$}  {}direct  channel  in-flight  verdict",
             "",
             "case",
             self.scenario("scenario"),
@@ -250,12 +257,17 @@ impl Table {
             None => "-",
         };
         println!(
-            "{:>pw$}  {:cw$}  {}{:6}  {:6}  {}",
+            "{:>pw$}  {:cw$}  {}{:6}  {:7}  {:9}  {}",
             format!("{done}/{}", self.total),
             report.case,
             self.scenario(report.scenario),
             reached(|p| &p.direct),
             reached(|p| &p.sukima),
+            match report.probes.as_ref().and_then(|p| p.in_flight.as_ref()) {
+                Some(Ok(())) => "yes",
+                Some(Err(_)) => "no",
+                None => "-",
+            },
             report.verdict,
             pw = self.progress_width,
             cw = self.case_width,
@@ -272,6 +284,7 @@ impl Table {
 
 #[derive(Serialize)]
 struct Report<'a> {
+    directory: String,
     case: &'a str,
     scenario: &'a str,
     /// Each path's request: null if it completed, else why not; none if the
@@ -291,18 +304,25 @@ fn serialize_probes<S: Serializer>(
         .map(|p| Paths {
             direct: p.direct.as_ref().err(),
             sukima: p.sukima.as_ref().err(),
+            in_flight: p.in_flight.as_ref().map(|p| p.as_ref().err()),
         })
         .serialize(serializer)
 }
 
 impl<'a> Report<'a> {
-    fn new(case: &'a Case, scenario: &'a Scenario, result: anyhow::Result<Paths<Probe>>) -> Self {
+    fn new(
+        case: &'a Case,
+        scenario: &'a Scenario,
+        directory: String,
+        result: anyhow::Result<Paths<Probe>>,
+    ) -> Self {
         let (probes, error) = match result {
             Ok(probes) => (Some(probes), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         Self {
             case: &case.name,
+            directory,
             scenario: &scenario.name,
             verdict: Verdict::of(case, scenario, probes.as_ref()),
             probes,
@@ -328,6 +348,8 @@ enum Verdict {
     Invalid,
     /// The run could not happen.
     Error,
+    /// Reachability measured on a healthy comparison channel after apply.
+    Measured,
 }
 
 impl Verdict {
@@ -339,6 +361,14 @@ impl Verdict {
         if probes.direct.is_ok() != case.expects_direct(scenario) {
             return Self::Invalid;
         }
+        if scenario.comparison {
+            return Self::Measured;
+        }
+        if let Some(stream) = &probes.in_flight
+            && stream.is_ok() != probes.sukima.is_ok()
+        {
+            return Self::Fail;
+        }
         match (probes.sukima.is_ok(), case.known_in(scenario).is_some()) {
             (true, false) => Self::Ok,
             (false, false) => Self::Fail,
@@ -349,7 +379,7 @@ impl Verdict {
 
     /// Returns whether the run went as its case says.
     fn is_expected(self) -> bool {
-        matches!(self, Self::Ok | Self::Known)
+        matches!(self, Self::Ok | Self::Known | Self::Measured)
     }
 }
 
@@ -362,6 +392,7 @@ impl fmt::Display for Verdict {
             Self::Fixed => "fixed",
             Self::Invalid => "invalid",
             Self::Error => "error",
+            Self::Measured => "measured",
         })
     }
 }
