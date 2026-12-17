@@ -27,19 +27,30 @@ const MESSAGES: &str = "/v1/messages";
 /// conversation, so both directions carry full-sized segments.
 pub const BODY_SIZE: usize = 256 << 10;
 
-/// The scenarios and cases of a lab file.
+/// The scenarios and cases of a plan file.
 pub struct Plan {
+    /// The file's stem, such as `matrix`.
+    pub name: String,
     pub scenarios: Vec<Scenario>,
     pub cases: Vec<Case>,
 }
 
 impl Plan {
-    /// Reads and checks the lab file at `path`.
+    /// Reads and checks the plan file at `path`.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let File { scenarios, cases } =
             toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        let plan = Self { scenarios, cases };
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .with_context(|| format!("plan name of {}", path.display()))?
+            .to_owned();
+        let plan = Self {
+            name,
+            scenarios,
+            cases,
+        };
         plan.check()
             .with_context(|| format!("check {}", path.display()))?;
         Ok(plan)
@@ -76,29 +87,18 @@ impl Plan {
         Ok(())
     }
 
-    /// Selects the defaults or the union of the requested groups and scenarios.
-    pub fn select(&self, names: &[String]) -> anyhow::Result<Vec<&Scenario>> {
-        if names.is_empty() {
-            return Ok(self.scenarios.iter().filter(|s| s.is_default).collect());
-        }
-        let mut selected = Vec::new();
-        let mut seen = HashSet::new();
-        for name in names {
-            let mut matches = self
-                .scenarios
-                .iter()
-                .filter(|s| match name.as_str() {
-                    "all" => !s.comparison,
-                    "comparison" => s.comparison,
-                    _ => s.name == *name,
-                })
-                .peekable();
-            if matches.peek().is_none() {
-                bail!("no scenario matches {name}");
-            }
-            selected.extend(matches.filter(|s| seen.insert(&s.name)));
-        }
-        Ok(selected)
+    /// Selects the defaults, or the scenarios that any of `names` selects.
+    pub fn select(&self, names: &[String]) -> Vec<&Scenario> {
+        self.scenarios
+            .iter()
+            .filter(|s| {
+                if names.is_empty() {
+                    s.is_default
+                } else {
+                    names.iter().any(|name| s.selected_by(name))
+                }
+            })
+            .collect()
     }
 }
 
@@ -189,6 +189,15 @@ impl Scenario {
         // Catch invalid placeholders before creating any nodes.
         RunConfig::new(self, "c0", Path::new("."))?;
         Ok(())
+    }
+
+    /// Whether `name`, a scenario name or group, selects this scenario.
+    pub fn selected_by(&self, name: &str) -> bool {
+        match name {
+            "all" => !self.comparison,
+            "comparison" => self.comparison,
+            _ => self.name == name,
+        }
     }
 
     pub fn upstream(
@@ -317,11 +326,12 @@ impl Case {
             Duration::from_secs(scenario.timeout_secs.map_or(3, NonZeroU64::get))
         });
         let command = format!(
-            "curl -sSf -m {}{cacert} -H 'content-type: application/json' -H 'anthropic-version: \
+            "curl -sSf{cacert} -H 'content-type: application/json' -H 'anthropic-version: \
              2023-06-01' --data-binary @{}",
-            timeout.as_secs_f64(),
             shell_path(&request)
         );
+        // Last, so that no probe argument can override it.
+        let max_time = format!(" -m {}", timeout.as_secs_f64());
         let concurrency = scenario.concurrency.get();
         let probe = |client: &Node, name: &str, target: &str| -> anyhow::Result<Probe> {
             // One curl process opens every connection at once, so they arrive
@@ -335,7 +345,7 @@ impl Case {
                 .collect();
             let output = client.sh(&format!(
                 "{command} --parallel --parallel-immediate --parallel-max {concurrency} -w \
-                 '%{{urlnum}} %{{exitcode}} %{{errormsg}}\\n'{transfers}",
+                 '%{{urlnum}} %{{exitcode}} %{{errormsg}}\\n'{transfers}{max_time}",
             ))?;
             let failures = failures(&output, &outputs);
             for output in &outputs {
@@ -449,22 +459,11 @@ fn failures(output: &Output, outputs: &[PathBuf]) -> anyhow::Result<Vec<String>>
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             text => text.with_context(|| format!("read {}", path.display()))?,
         };
-        if !ends_with_message_stop(&text) {
+        if !crate::stream::ends_with_stop(&text) {
             failures.push("the stream ended before message_stop".to_owned());
         }
     }
     Ok(failures)
-}
-
-/// Returns whether an SSE stream ends with a complete `message_stop` event:
-/// its data, then the blank line that ends an event.
-fn ends_with_message_stop(text: &str) -> bool {
-    let Some(events) = text.strip_suffix("\n\n") else {
-        return false;
-    };
-    let last = events.rsplit("\n\n").next().unwrap_or_default();
-    last.lines().any(|line| line == "event: message_stop")
-        && last.lines().any(|line| line.starts_with("data:"))
 }
 
 /// One value per path a request can take.

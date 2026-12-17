@@ -1,5 +1,5 @@
-//! Coordinates an SSE response with a perturbation using the origin's release
-//! file.
+//! Checks SSE responses and coordinates one with a perturbation using the
+//! origin's release file.
 
 use std::{
     fs,
@@ -26,9 +26,12 @@ pub fn during(
     let start = Instant::now();
     thread::scope(|s| {
         let client = s.spawn(|| {
+            // The timeout comes last, so that no probe argument can override
+            // it.
             host.sh(&format!(
-                "{command} --retry 0 --no-buffer --output {}",
-                shell_path(&body)
+                "{command} --retry 0 --no-buffer --output {} -m {}",
+                shell_path(&body),
+                timeout.as_secs_f64()
             ))
         });
         // Keep the first response ID so a proxy reconnect cannot substitute
@@ -68,21 +71,26 @@ pub fn during(
     })
 }
 
-// The gated origin emits complete LF-delimited SSE records with one JSON data
-// line.
+/// Returns whether an SSE body ends with a complete `message_stop` event.
+pub fn ends_with_stop(body: &str) -> bool {
+    body.strip_suffix("\n\n")
+        .and_then(|records| sse_event(records.rsplit("\n\n").next().unwrap_or(records)))
+        .is_some_and(|(event, data)| event == "message_stop" && data["type"] == "message_stop")
+}
+
+// Both origins emit complete LF-delimited SSE records with one JSON data line.
 fn sse_events(body: &str) -> Vec<(&str, serde_json::Value)> {
     let mut records = body.split("\n\n").collect::<Vec<_>>();
     records.pop(); // an incomplete final record has not been dispatched
-    records
-        .into_iter()
-        .filter_map(|record| {
-            let (event, data) = record.split_once("\ndata: ")?;
-            Some((
-                event.strip_prefix("event: ")?,
-                serde_json::from_str(data).ok()?,
-            ))
-        })
-        .collect()
+    records.into_iter().filter_map(sse_event).collect()
+}
+
+fn sse_event(record: &str) -> Option<(&str, serde_json::Value)> {
+    let (event, data) = record.split_once("\ndata: ")?;
+    Some((
+        event.strip_prefix("event: ")?,
+        serde_json::from_str(data).ok()?,
+    ))
 }
 
 fn is_delta(event: &str, data: &serde_json::Value, text: &str) -> bool {

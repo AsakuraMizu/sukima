@@ -1,17 +1,19 @@
 # Lab configuration
 
-The lab runs each selected case in each selected scenario. A scenario defines how to reach the service. A case defines what changes on the network and which requests should still succeed.
+The lab runs plans. Each plan in [plans/](plans/) runs each selected case in each of its selected scenarios. A scenario defines how to reach the service. A case defines what changes on the network and which requests should still succeed.
 
-By default, [run.sh](run.sh) reads [lab.toml](lab.toml). Pass a [standalone test](tests/) as the first argument to use its scenarios and cases in place of the defaults. For example, from the repository root after `cargo build`:
+[matrix.toml](plans/matrix.toml) crosses the general faults with every entry point. The other plans pair targeted cases with the scenarios they apply to, such as DNS failover or a client cut off in flight.
+
+By default, [run.sh](run.sh) runs every plan. Pass plan files to run only those. For example, from the repository root after `cargo build`:
 
 ```sh
-./sukima-lab/run.sh sukima-lab/tests/dns.toml
+./sukima-lab/run.sh sukima-lab/plans/dns.toml
 ```
 
 ## Scenarios
 
-Give each `[[scenarios]]` entry a unique `name` and a `probe`. Set `default = true` on at least one scenario.
-Two names are reserved for groups. `--scenario all` selects all non-comparison scenarios and `--scenario comparison` selects all comparisons.
+Give each `[[scenarios]]` entry a `name` that is unique in its plan and a `probe`. Set `default = true` on at least one scenario per plan.
+Two names are reserved for groups. `--scenario all` selects all non-comparison scenarios and `--scenario comparison` selects all comparisons. A selection applies to every plan, and each name must match a scenario in at least one.
 
 | Field | Default | Purpose |
 | --- | --- | --- |
@@ -58,7 +60,7 @@ Each `[[cases]]` entry runs in a fresh topology. A case with neither `apply` nor
 | `apply` | None | Shell script to run on the host after sukima starts. `$SUKIMA_PID` identifies its process. |
 | `gw` | None | Shell script to run on the gateway after `apply`. |
 | `direct_reachable` | `false` | Expect direct access to survive the fault in all scenarios (`true`) or only in the named ones (`{ scenarios = ["forward-tcp"] }`). |
-| `known` | None | Expect a channel failure. Give a `reason` and optionally a list of `scenarios` to limit where it applies. |
+| `known` | None | Expect a channel failure, which in an `in_flight` scenario may be the reply in flight alone. Give a `reason` and optionally a list of `scenarios` to limit where it applies. |
 
 ### Network addresses
 
@@ -66,14 +68,14 @@ The host uses `eth0` at `192.0.2.2/24` with gateway `192.0.2.1`. Inbound probes 
 
 ## Results
 
-`direct` and `channel` show whether a new request completed directly and through sukima, respectively. For `in_flight` scenarios, `in-flight` shows whether the original reply reached `message_stop`.
+`plan` shows the plan of each run when several run. `direct` and `channel` show whether a new request completed directly and through sukima, respectively. For `in_flight` scenarios, `in-flight` shows whether the original reply reached `message_stop`.
 
 | Verdict | Meaning | Expected |
 | --- | --- | --- |
 | `ok` | The channel succeeded as expected. | Yes |
-| `known` | The channel failed as expected. | Yes |
+| `known` | The channel, or only its reply in flight, failed as expected. | Yes |
 | `measured` | A comparison recorded whether the channel succeeded. Either outcome is accepted. | Yes |
-| `fail` | The channel failed unexpectedly, or `channel` and `in-flight` disagreed in an `in_flight` scenario. | No |
+| `fail` | The channel failed unexpectedly: a new request or, in an `in_flight` scenario, the reply in flight. | No |
 | `fixed` | The channel succeeded despite a `known` failure. Review the case's expectation. | No |
 | `invalid` | Direct access differed from the case's expectation, even in a comparison. | No |
 | `error` | The lab could not complete the run. | No |

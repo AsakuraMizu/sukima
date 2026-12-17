@@ -26,7 +26,7 @@ Key invariants to preserve:
 - Always run `cargo build` before `./sukima-lab/run.sh`; the script executes prebuilt binaries from `target/debug/` and does not compile.
 - Match verification to the change:
   - `sukima` or `sukima-ebpf` changes: `cargo build`, `cargo clippy --all-targets`, `cargo test`, `cargo test -p sukima-ebpf --lib`, and `./sukima-lab/run.sh`.
-  - `sukima/src/ingress/` or `sukima-lab/` changes: run `./sukima-lab/run.sh --scenario all` for regression coverage.
+  - `sukima/src/ingress/` or `sukima-lab/` changes: run `./sukima-lab/run.sh --scenario all` for regression coverage across every plan.
   - Changes affecting comparison scenarios: also run `./sukima-lab/run.sh --scenario comparison` and inspect the measured outcomes.
   - Documentation-only changes do not require running the lab.
 

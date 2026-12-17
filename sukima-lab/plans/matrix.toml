@@ -1,4 +1,4 @@
-# See README.md for scenario and case fields, placeholders and results.
+# See ../README.md for scenario and case fields, placeholders and results.
 
 [[scenarios]]
 name = "reverse-tcp"

@@ -84,11 +84,12 @@ cargo build
 ./sukima-lab/run.sh
 ```
 
-See the [lab configuration reference](sukima-lab/README.md) for standalone tests, scenario and case fields, and results.
+See the [lab configuration reference](sukima-lab/README.md) for plans, scenario and case fields, and results.
 
 Useful flags:
 
-- `--scenario <name>` (repeatable): select scenarios from [`sukima-lab/lab.toml`](sukima-lab/lab.toml) instead of the defaults (`reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios or `--scenario comparison` for comparisons.
+- `<plan>...`: run only these plan files instead of every plan in [`sukima-lab/plans/`](sukima-lab/plans/).
+- `--scenario <name>` (repeatable): select scenarios by name instead of each plan's defaults (in [`matrix.toml`](sukima-lab/plans/matrix.toml): `reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios or `--scenario comparison` for comparisons.
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
 - `-j <n>`: parallel runs (default: `16`).
 - `--timeout <secs>`: per-probe timeout (default: `3` unless the scenario specifies a timeout).
