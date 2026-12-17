@@ -1,0 +1,7 @@
+#!/bin/sh
+# Append the current build to the initramfs in the disposable container.
+set -eu
+mkdir -p /tmp/guest/bin
+cp target/debug/sukima /tmp/guest/bin/
+(cd /tmp/guest && find . | cpio -o --quiet -H newc) >> /opt/vm/initramfs
+exec "$@"

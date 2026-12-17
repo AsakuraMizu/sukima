@@ -1,0 +1,38 @@
+# These cases must never run in the shared kernel.
+requires_vm = true
+
+[[scenarios]]
+name = "vm-reverse"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+prepare = """
+set -eu
+test "$(ls /sys/class/net | wc -l)" -eq 2
+"""
+
+[[cases]]
+name = "baseline"
+
+[[cases]]
+name = "netdev-max-backlog"
+direct_reachable = true
+apply = '''
+set -eu
+key=/proc/sys/net/core/netdev_max_backlog
+before=$(cat "$key")
+echo "$((before + 1))" > "$key"
+after=$(cat "$key")
+echo "netdev_max_backlog $before -> $after"
+test "$after" -eq "$((before + 1))"
+'''
+
+[[cases]]
+name = "virtio-link-cycle"
+apply = '''
+set -eu
+# Cycling the driver removes the kernel's default route.
+ethtool -i eth0
+ip link set eth0 down
+ip link set eth0 up
+'''

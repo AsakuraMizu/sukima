@@ -1,4 +1,4 @@
-//! A case's network, each node in its own network namespace:
+//! Each node has its own network namespace or, for VM hosts, its own kernel.
 //!
 //! ```text
 //! host (sukima, curl) --eth0-- gw (router, DNS) --eth1-- origin (model API mock, example.com)
@@ -32,7 +32,10 @@ use rcgen::{
 };
 
 pub use self::config::RunConfig;
-use crate::case::{BODY_SIZE, Scenario, shell_path, shell_quote};
+use crate::{
+    case::{BODY_SIZE, Scenario, shell_path, shell_quote},
+    vm::Guest,
+};
 
 /// The certificate of the CA that issued the origin's, in the case directory.
 const ORIGIN_CA: &str = "ca.pem";
@@ -70,6 +73,7 @@ const _: () =
 const SUKIMA_LISTEN: &str = "127.0.0.1:7890";
 /// sukima's log in the case directory.
 pub const SUKIMA_LOG: &str = "sukima.log";
+const LOG_FILTER: &str = "info,sukima::dns=debug,sukima::network=debug";
 /// How long services may take to come up.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Limit process starts if a preflight queue stays busy.
@@ -105,15 +109,15 @@ pub struct Topology {
     pub origin: Node,
 }
 
-/// A network namespace. Nodes with their own kernel (microVMs) will offer the
-/// same `sh` and `spawn`.
+/// A network namespace or the guest at the host end of the link.
 pub struct Node {
     ns: String,
+    guest: Option<Guest>,
     sukima_pid: Option<u32>,
 }
 
 impl Topology {
-    /// Builds the namespaces, links and services, and waits until the host
+    /// Builds the nodes, links and services, and waits until the host
     /// reaches the origin by name at its URL, and for `inbound`
     /// runs its [`LOCAL_SERVICE`]. `fixtures` holds the replies of both model
     /// API mocks; `dir`, which must exist, receives configs, certificates and
@@ -123,27 +127,41 @@ impl Topology {
         dir: PathBuf,
         fixtures: &Path,
         scenario: &Scenario,
+        vm: bool,
+        probe_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let config = RunConfig::new(scenario, prefix, &dir)?;
         let netns = config.netns.clone().map(Node::create).transpose()?;
+        let gw = Node::create(format!("{prefix}-gw"))?;
+        let host = if vm {
+            gw.run("ip tuntap add name eth0 mode tap multi_queue")?;
+            Node {
+                ns: format!("{prefix}-guest"),
+                guest: Some(Guest::boot(&dir, &gw.ns, HOST_QUEUES, probe_timeout)?),
+                sukima_pid: None,
+            }
+        } else {
+            let host = Node::create(format!("{prefix}-host"))?;
+            link(
+                &format!("{prefix}l0"),
+                (&host, "eth0"),
+                (&gw, "eth0"),
+                HOST_QUEUES,
+            )?;
+            host
+        };
         let mut topology = Self {
             dir,
             config,
             ca: None,
             children: vec![],
             sukima: None,
-            host: Node::create(format!("{prefix}-host"))?,
+            host,
             _netns: netns,
-            gw: Node::create(format!("{prefix}-gw"))?,
+            gw,
             origin: Node::create(format!("{prefix}-origin"))?,
         };
         let t = &mut topology;
-        link(
-            &format!("{prefix}l0"),
-            (&t.host, "eth0"),
-            (&t.gw, "eth0"),
-            HOST_QUEUES,
-        )?;
         link(
             &format!("{prefix}l1"),
             (&t.gw, "eth1"),
@@ -151,8 +169,9 @@ impl Topology {
             1,
         )?;
 
+        let queues = if vm { "combined 1" } else { "rx 1 tx 1" };
         t.host.run(&format!(
-            "ip link set lo up && ip link set eth0 up && ethtool -L eth0 rx 1 tx 1 && ip addr add \
+            "ip link set lo up && ip link set eth0 up && ethtool -L eth0 {queues} && ip addr add \
              {HOST_IP}/24 dev eth0 && ip route add default via 192.0.2.1"
         ))?;
         if scenario.shared {
@@ -162,9 +181,12 @@ impl Topology {
                 "sysctl -qw net.ipv4.ip_local_reserved_ports={first}-{last}"
             ))?;
         }
-        let etc = t.host.etc();
-        fs::create_dir_all(&etc)?;
-        fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.1\n")?;
+
+        if !vm {
+            let etc = t.host.etc();
+            fs::create_dir_all(&etc)?;
+            fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.1\n")?;
+        }
 
         t.gw.run(
             "ip link set lo up && ip link set eth0 up && ip link set eth1 up && ip addr add \
@@ -362,6 +384,20 @@ impl Topology {
             .forward
             .map(|addr| format!("forwarding port {} to {LOCAL_SERVICE}", addr.port()));
         let log = self.dir.join(SUKIMA_LOG);
+        let listening = || {
+            let text = fs::read_to_string(&log)?;
+            Ok(text.matches("listening on").count() >= endpoints
+                && forwarding.as_ref().is_none_or(|line| text.contains(line)))
+        };
+        if let Some(guest) = &self.host.guest {
+            guest.start_sukima(&config, &log, LOG_FILTER)?;
+            wait("sukima to listen", || {
+                guest.check_sukima()?;
+                listening()
+            })?;
+            self.host.sukima_pid = Some(guest.sukima_pid()?);
+            return Ok(());
+        }
         let binary = binary.to_str().context("sukima path is not UTF-8")?;
         let config = config.to_str().context("config path is not UTF-8")?;
         let mut child = self.host.spawn(&[binary, config], &log)?;
@@ -383,9 +419,7 @@ impl Topology {
                 }
                 bail!("sukima exited with {status}");
             }
-            let text = fs::read_to_string(&log)?;
-            Ok(text.matches("listening on").count() >= endpoints
-                && forwarding.as_ref().is_none_or(|line| text.contains(line)))
+            listening()
         });
         self.host.sukima_pid = Some(child.id());
         self.sukima = Some(child);
@@ -394,6 +428,9 @@ impl Topology {
 
     /// Fails if sukima has exited since it started.
     pub fn check_sukima(&mut self) -> anyhow::Result<()> {
+        if let Some(guest) = &self.host.guest {
+            guest.check_sukima()?;
+        }
         if let Some(child) = &mut self.sukima
             && let Some(status) = child.try_wait()?
         {
@@ -437,12 +474,15 @@ impl Drop for Topology {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if self.host.guest.is_some() {
+            return;
+        }
+        let _ = fs::remove_dir_all(self.host.etc());
         if let Some(path) = &self.config.socket
             && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
         {
             let _ = fs::remove_file(path);
         }
-        let _ = fs::remove_dir_all(self.host.etc());
     }
 }
 
@@ -454,6 +494,7 @@ impl Node {
         )?;
         Ok(Self {
             ns,
+            guest: None,
             sukima_pid: None,
         })
     }
@@ -464,9 +505,15 @@ impl Node {
         Path::new("/etc/netns").join(&self.ns)
     }
 
-    /// Runs a shell script in the namespace. `ip netns exec` also gives it the
-    /// namespace's `/sys` and `/etc/netns/<ns>/resolv.conf`.
+    /// Runs a shell script on this node. For namespaces, `ip netns exec`
+    /// supplies the namespace's `/sys` and `/etc/netns/<ns>/resolv.conf`.
     pub fn sh(&self, script: &str) -> anyhow::Result<Output> {
+        if let Some(guest) = &self.guest {
+            return match self.sukima_pid {
+                Some(pid) => guest.sh(&format!("export SUKIMA_PID={pid}\n{script}")),
+                None => guest.sh(script),
+            };
+        }
         self.exec()
             .args(["sh", "-c", script])
             .stdin(Stdio::null())
@@ -481,10 +528,13 @@ impl Node {
 
     /// Starts `args` in the namespace with its output going to `log`.
     fn spawn(&self, args: &[&str], log: &Path) -> anyhow::Result<Child> {
+        if self.guest.is_some() {
+            bail!("cannot spawn a namespace process on a guest");
+        }
         let log = fs::File::create(log)?;
         self.exec()
             .args(args)
-            .env("RUST_LOG", "info,sukima::dns=debug,sukima::network=debug")
+            .env("RUST_LOG", LOG_FILTER)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -509,7 +559,9 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let _ = Command::new("ip").args(["netns", "del", &self.ns]).output();
+        if self.guest.is_none() {
+            let _ = Command::new("ip").args(["netns", "del", &self.ns]).output();
+        }
     }
 }
 

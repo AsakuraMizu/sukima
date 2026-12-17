@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/applets
+/bin/busybox --install -s /applets
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+. /modules
+mount -t 9p -o trans=virtio,version=9p2000.L,cache=none lab /lab
+cd /lab/control
+dir=$(cat guest-path)
+mkdir -p "$(dirname "$dir")"
+ln -s /lab "$dir"
+stty raw -echo
+date -u -s "@$(cat time)"
+uname -a | tee kernel.txt
+cat /proc/sys/kernel/random/boot_id | tee boot-id
+/bin/ip -br link | tee interfaces.txt
+touch ready
+while read -r id; do
+    (
+        rc=0
+        sh "$id.sh" </dev/null >"$id.out" 2>"$id.err" || rc=$?
+        echo "$rc" >"$id.tmp"
+        mv "$id.tmp" "$id.done"
+    ) &
+done

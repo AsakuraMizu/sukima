@@ -72,7 +72,7 @@ The host keeps ARP, ICMP and traffic outside the range. `sukima` independently l
 
 Run `cargo test` for the userspace tests and `cargo test -p sukima-ebpf --lib` for the packet classifier. Neither requires a network attachment.
 
-`sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). Each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
+`sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). By default, each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
 In scenarios with an `https://` upstream, such as `reverse-https-tcp`, the origin serves the mock only over HTTPS, with a certificate from a CA the lab makes for the run.
 Inbound scenarios, such as `forward-tcp`, test the management channel the other way round: the `origin` node sends concurrent requests to a local service on the host, both through a port `sukima` forwards and directly to the host's address.
 `forward-shared` does the same on a shared address, where `sukima`'s forwarded port lies inside `shared-ports` and the local service's own port stays with the host.
@@ -88,10 +88,11 @@ See the [lab configuration reference](sukima-lab/README.md) for plans, scenario 
 
 Useful flags:
 
-- `<plan>...`: run only these plan files instead of every plan in [`sukima-lab/plans/`](sukima-lab/plans/).
-- `--scenario <name>` (repeatable): select scenarios by name instead of each plan's defaults (in [`matrix.toml`](sukima-lab/plans/matrix.toml): `reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios or `--scenario comparison` for comparisons.
+- `<plan>...`: run only these plan files from [`sukima-lab/plans/`](sukima-lab/plans/).
+- `--scenario <name>` (repeatable): select scenarios by name instead of each plan's defaults (in [`matrix.toml`](sukima-lab/plans/matrix.toml): `reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios, `--scenario comparison` for comparisons, or `--scenario agent` for [agent recovery](sukima-lab/README.md#agent-recovery).
 - `--filter <substr>`: run only cases whose name contains `<substr>`.
-- `-j <n>`: parallel runs (default: `16`).
+- `--vm`: run each host in a fresh VM to test global kernel settings and NIC drivers.
+- `-j <n>`: parallel runs (default: `16`, or `2` with `--vm`).
 - `--timeout <secs>`: per-probe timeout (default: `3` unless the scenario specifies a timeout).
 
 Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
@@ -126,4 +127,4 @@ netns = "lab"
 
 - `sukima/`: userspace daemon (ingress, outbound network layer, `smoltcp` stack, AF_XDP device, XDP loader).
 - `sukima-ebpf/`: XDP program compiled to eBPF and embedded into `sukima` at build time.
-- `sukima-lab/`: containerized network-namespace test harness and case definitions.
+- `sukima-lab/`: containerized test harness and case definitions.

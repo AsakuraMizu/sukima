@@ -17,7 +17,10 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology};
+use crate::{
+    agent::Agent,
+    topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology},
+};
 
 /// The origin when a scenario names none.
 const DEFAULT_UPSTREAM: &str = "http://example.com";
@@ -31,6 +34,7 @@ pub const BODY_SIZE: usize = 256 << 10;
 pub struct Plan {
     /// The file's stem, such as `matrix`.
     pub name: String,
+    pub requires_vm: bool,
     pub scenarios: Vec<Scenario>,
     pub cases: Vec<Case>,
 }
@@ -39,8 +43,11 @@ impl Plan {
     /// Reads and checks the plan file at `path`.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let File { scenarios, cases } =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let File {
+            requires_vm,
+            scenarios,
+            cases,
+        } = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         let name = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -48,6 +55,7 @@ impl Plan {
             .to_owned();
         let plan = Self {
             name,
+            requires_vm,
             scenarios,
             cases,
         };
@@ -66,10 +74,17 @@ impl Plan {
                 .check()
                 .with_context(|| format!("scenario {}", scenario.name))?;
         }
-        if !self.scenarios.iter().any(|s| s.is_default) {
-            bail!("no scenario is a default");
+        if self.scenarios.is_empty() {
+            bail!("plan has no scenarios");
         }
+        let has_agent = self.scenarios.iter().any(|s| s.agent.is_some());
         for case in &self.cases {
+            if has_agent && case.repair.is_none() {
+                bail!("case {}: agent recovery requires repair", case.name);
+            }
+            if case.repair.is_some() && (case.apply.is_none() || case.gw.is_some() || case.warmup) {
+                bail!("case {}: repair requires apply alone", case.name);
+            }
             let known = case.known.as_ref().and_then(|k| k.scenarios.as_deref());
             let direct_reachable = match &case.direct_reachable {
                 DirectReachable::Everywhere(_) => None,
@@ -105,6 +120,8 @@ impl Plan {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    requires_vm: bool,
     scenarios: Vec<Scenario>,
     cases: Vec<Case>,
 }
@@ -117,7 +134,7 @@ pub struct Scenario {
     /// Share the host's IPv4 address and reserve a port range for sukima.
     #[serde(default)]
     pub shared: bool,
-    /// Whether the lab runs in this scenario when given none.
+    /// Whether this is a default scenario of the plan.
     #[serde(default, rename = "default")]
     is_default: bool,
     /// The origin as sukima's `upstream`, [`DEFAULT_UPSTREAM`] if none, whose
@@ -128,10 +145,10 @@ pub struct Scenario {
     /// sukima's forwarded port and directly on the host's address.
     #[serde(default)]
     pub inbound: bool,
-    /// curl arguments that send the request through sukima. `{listen}` and
+    /// curl arguments. Agents default to `http://{listen}`. `{listen}` and
     /// `{socket}` stand for sukima's TCP and unix socket endpoints,
     /// `{forward}` for its forwarded endpoint.
-    pub probe: String,
+    pub probe: Option<String>,
     /// Requests sent at once on each path. All must complete.
     #[serde(default = "one")]
     concurrency: NonZeroUsize,
@@ -145,6 +162,8 @@ pub struct Scenario {
     pub comparison: bool,
     #[serde(default)]
     pub in_flight: bool,
+    /// Client that runs the recovery conversation instead of a curl probe.
+    pub agent: Option<Agent>,
 }
 
 /// One endpoint for the origin server, its certificate and both request paths.
@@ -161,7 +180,7 @@ fn one() -> NonZeroUsize {
 
 impl Scenario {
     fn check(&self) -> anyhow::Result<()> {
-        if matches!(self.name.as_str(), "all" | "comparison") {
+        if matches!(self.name.as_str(), "all" | "comparison" | "agent") {
             bail!("name reserved for a scenario group");
         }
         if self.in_flight && self.inbound {
@@ -187,7 +206,16 @@ impl Scenario {
             bail!("comparison cannot be combined with in_flight");
         }
         // Catch invalid placeholders before creating any nodes.
-        RunConfig::new(self, "c0", Path::new("."))?;
+        let config = RunConfig::new(self, "c0", Path::new("."))?;
+        if self.agent.is_some()
+            && (self.inbound
+                || self.in_flight
+                || self.comparison
+                || self.concurrency.get() != 1
+                || config.upstream.tls)
+        {
+            bail!("agent requires an outbound HTTP scenario with a single client");
+        }
         Ok(())
     }
 
@@ -196,8 +224,29 @@ impl Scenario {
         match name {
             "all" => !self.comparison,
             "comparison" => self.comparison,
+            "agent" => self.agent.is_some(),
             _ => self.name == name,
         }
+    }
+
+    /// Check only the selected scenarios for guest support. Other scenarios
+    /// in the same file may require a host network namespace.
+    pub fn check_vm(&self) -> anyhow::Result<()> {
+        if let Some(transport) = self
+            .config
+            .get("experiment")
+            .and_then(|e| e.get("transport"))
+            && !matches!(transport.as_str(), Some("sukima" | "kernel"))
+        {
+            bail!("VM hosts do not support experiment.transport = {transport}");
+        }
+        let config = RunConfig::new(self, "c0", Path::new("."))?;
+        if self.inbound || self.agent.is_some() || self.comparison || config.netns.is_some() {
+            bail!(
+                "VM hosts require outbound curl probes without comparison or a lab-managed netns"
+            );
+        }
+        Ok(())
     }
 
     pub fn upstream(
@@ -237,8 +286,10 @@ impl Scenario {
 #[serde(deny_unknown_fields)]
 pub struct Case {
     pub name: String,
-    /// Shell script run on the host after sukima starts.
+    /// Host script run by the lab or by the agent on its first turn.
     pub apply: Option<String>,
+    /// Command the mock gives the agent after it reports the fault.
+    pub repair: Option<String>,
     /// Shell script run on the gateway after any host script.
     gw: Option<String>,
     /// Warm the channel and keep its DNS and neighbor caches across the fault.
@@ -312,19 +363,23 @@ impl Case {
     ) -> anyhow::Result<Paths<Probe>> {
         let dir = env.dir(prefix);
         fs::create_dir_all(&dir)?;
+        let timeout = env.timeout.unwrap_or_else(|| {
+            Duration::from_secs(scenario.timeout_secs.map_or(3, NonZeroU64::get))
+        });
+        if let Some(agent) = scenario.agent {
+            return agent.run(self, scenario, prefix, env, timeout);
+        }
         let fixtures = dir.join("fixtures.json");
         fs::write(&fixtures, fixtures_json())?;
         let request = dir.join("request.json");
         fs::write(&request, request_json())?;
-        let mut topology = Topology::build(prefix, dir.clone(), &fixtures, scenario)?;
+        let mut topology =
+            Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm, timeout)?;
         topology.start_sukima(&env.sukima)?;
         let cacert = topology
             .ca()
             .map(|ca| format!(" --cacert {}", shell_path(ca)))
             .unwrap_or_default();
-        let timeout = env.timeout.unwrap_or_else(|| {
-            Duration::from_secs(scenario.timeout_secs.map_or(3, NonZeroU64::get))
-        });
         let command = format!(
             "curl -sSf{cacert} -H 'content-type: application/json' -H 'anthropic-version: \
              2023-06-01' --data-binary @{}",
@@ -490,6 +545,7 @@ pub type Probe = Result<(), String>;
 
 /// What a run needs besides the case.
 pub struct Env {
+    pub vm: bool,
     pub sukima: PathBuf,
     /// Parent of each case's config and log directory.
     pub work: PathBuf,
