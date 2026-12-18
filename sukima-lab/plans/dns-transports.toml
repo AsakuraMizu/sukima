@@ -3,31 +3,27 @@
 name = "netns-dns-unix"
 default = true
 timeout_secs = 13
-prepare = "sh sukima-lab/netns.sh {netns}"
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-config = { listen = false, experiment = { transport = "netns", netns = "{netns}", resolver = "sukima" } }
+config = { listen = false, experiment = { transport = "netns", resolver = "sukima" } }
 
 [[scenarios]]
 name = "netns-system-unix"
 default = true
-prepare = "sh sukima-lab/netns.sh {netns}"
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-config = { listen = false, experiment = { transport = "netns", netns = "{netns}", resolver = "system" } }
+config = { listen = false, experiment = { transport = "netns", resolver = "system" } }
 
 [[scenarios]]
 name = "vrf-dns-unix"
 default = true
 timeout_secs = 13
-prepare = "sh sukima-lab/vrf.sh"
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-config = { listen = false, experiment = { transport = "vrf", vrf = "vrf7", resolver = "sukima" } }
+config = { listen = false, experiment = { transport = "vrf", resolver = "sukima" } }
 
 [[scenarios]]
 name = "vrf-system-unix"
 default = true
-prepare = "sh sukima-lab/vrf.sh"
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-config = { listen = false, experiment = { transport = "vrf", vrf = "vrf7", resolver = "system" } }
+config = { listen = false, experiment = { transport = "vrf", resolver = "system" } }
 
 [[cases]]
 name = "baseline"

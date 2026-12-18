@@ -12,6 +12,11 @@
 //! second mock on port 8080, which sukima forwards a port of its own address
 //! to: 2222 on 192.0.2.10, or on a shared address the top of the shared ports
 //! on 192.0.2.2. The origin is then the client.
+//!
+//! A comparison transport through a namespace or VRF gets its own interface,
+//! `cmp0` at 192.0.2.11 on the host's link: an ipvlan moved into a namespace
+//! of the run, or a macvlan enslaved to [`VRF`], so the direct request keeps
+//! the host's routes.
 
 mod config;
 
@@ -31,6 +36,7 @@ use rcgen::{
     KeyPair, KeyUsagePurpose,
 };
 
+use self::config::Isolation;
 pub use self::config::RunConfig;
 use crate::{
     case::{BODY_SIZE, Scenario, shell_path, shell_quote},
@@ -56,6 +62,11 @@ const HOST_QUEUES: u8 = 4;
 pub const HOST_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 /// sukima's own address in the host's subnet, unless it shares the host's.
 const SUKIMA_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+/// The address of the comparison interface.
+const COMPARISON_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 11);
+/// The VRF master of the comparison interface, and its routing table.
+const VRF: &str = "vrf7";
+const VRF_TABLE: u32 = 107;
 /// sukima's forwarded port on its own address, for inbound runs.
 const FORWARD_PORT: u16 = 2222;
 /// sukima's forwarded port on the shared address, for inbound runs: it must
@@ -131,7 +142,10 @@ impl Topology {
         probe_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let config = RunConfig::new(scenario, prefix, &dir)?;
-        let netns = config.netns.clone().map(Node::create).transpose()?;
+        let netns = match &config.isolation {
+            Some(Isolation::Netns(name)) => Some(Node::create(name.clone())?),
+            _ => None,
+        };
         let gw = Node::create(format!("{prefix}-gw"))?;
         let host = if vm {
             gw.run("ip tuntap add name eth0 mode tap multi_queue")?;
@@ -228,6 +242,22 @@ impl Topology {
         };
         let mock_port = mock_port.to_string();
         let fixtures = fixtures.to_str().context("fixtures path is not UTF-8")?;
+        match &t.config.isolation {
+            Some(Isolation::Netns(ns)) => t.host.run(&format!(
+                "ip link add link eth0 name cmp0 type ipvlan mode l2 && ip link set cmp0 netns \
+                 {ns} && ip -n {ns} link set lo up && ip -n {ns} link set cmp0 up && ip -n {ns} \
+                 addr add {COMPARISON_IP}/24 dev cmp0 && ip -n {ns} route add default via \
+                 192.0.2.1"
+            )),
+            Some(Isolation::Vrf) => t.host.run(&format!(
+                "ip link add {VRF} type vrf table {VRF_TABLE} && ip link set {VRF} up && ip link \
+                 add link eth0 name cmp0 type macvlan mode bridge && ip link set cmp0 master \
+                 {VRF} && ip link set cmp0 up && ip addr add {COMPARISON_IP}/24 dev cmp0 && ip \
+                 route add table {VRF_TABLE} default via 192.0.2.1 dev cmp0"
+            )),
+            None => Ok(()),
+        }
+        .context("create the comparison interface")?;
         if let Some(prepare) = &t.config.prepare {
             t.host.run(prepare).context("prepare host topology")?;
         }

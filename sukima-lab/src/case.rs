@@ -230,20 +230,13 @@ impl Scenario {
     }
 
     /// Check only the selected scenarios for guest support. Other scenarios
-    /// in the same file may require a host network namespace.
+    /// in the same file may require a namespace or VRF on the host.
     pub fn check_vm(&self) -> anyhow::Result<()> {
-        if let Some(transport) = self
-            .config
-            .get("experiment")
-            .and_then(|e| e.get("transport"))
-            && !matches!(transport.as_str(), Some("sukima" | "kernel"))
-        {
-            bail!("VM hosts do not support experiment.transport = {transport}");
-        }
         let config = RunConfig::new(self, "c0", Path::new("."))?;
-        if self.inbound || self.agent.is_some() || self.comparison || config.netns.is_some() {
+        if self.inbound || self.agent.is_some() || self.comparison || config.isolation.is_some() {
             bail!(
-                "VM hosts require outbound curl probes without comparison or a lab-managed netns"
+                "VM hosts require outbound curl probes without comparison or an \
+                 experiment.transport through a namespace or VRF"
             );
         }
         Ok(())

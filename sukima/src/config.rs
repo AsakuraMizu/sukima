@@ -81,29 +81,9 @@ impl Config {
         }
         let forward = forwards(file.forward, shared_ports.as_ref())?;
         let mut experiment = file.experiment;
-        if experiment.netns.is_some() != (experiment.transport == Transport::Netns) {
-            bail!("experiment.netns must be set exactly when transport is 'netns'");
-        }
-        if experiment.vrf.is_some() != (experiment.transport == Transport::Vrf) {
-            bail!("experiment.vrf must be set exactly when transport is 'vrf'");
-        }
-        if let Some(path) = &mut experiment.netns {
-            if path.as_os_str().as_encoded_bytes().contains(&0)
-                || (!path.is_absolute() && path.file_name() != Some(path.as_os_str()))
-            {
-                bail!("experiment.netns: expected a namespace name or absolute path, got {path:?}");
-            }
-            if !path.is_absolute() {
-                *path = Path::new("/run/netns").join(path.as_path());
-            }
-        }
-        if let Some(name) = &experiment.vrf
-            && (matches!(name.as_str(), "" | "." | "..")
-                || name.len() >= libc::IFNAMSIZ
-                || name.contains(['\0', '/', ':'])
-                || name.bytes().any(|b| b.is_ascii_whitespace()))
-        {
-            bail!("experiment.vrf: invalid VRF device name {name:?}");
+        if let Transport::Netns(path) = &mut experiment.transport {
+            // An absolute path replaces the base.
+            *path = Path::new("/run/netns").join(&*path);
         }
         let dns = match file.dns {
             Some(dns) => dns,
@@ -174,14 +154,10 @@ pub struct Experiment {
     /// PEM file of the CA certificates an https upstream is verified against,
     /// instead of the built-in roots.
     pub upstream_ca: Option<PathBuf>,
-    /// Network namespace name or absolute path for [`Transport::Netns`].
-    pub netns: Option<PathBuf>,
-    /// VRF master device name for [`Transport::Vrf`].
-    pub vrf: Option<String>,
 }
 
 /// What carries outbound connections.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Transport {
     /// sukima's own stack on AF_XDP.
@@ -189,10 +165,12 @@ pub enum Transport {
     Sukima,
     /// The host's network stack, for comparison.
     Kernel,
-    /// Kernel sockets created in [`Experiment::netns`].
-    Netns,
-    /// Kernel sockets bound to [`Experiment::vrf`].
-    Vrf,
+    /// Kernel sockets created in the network namespace with this name or
+    /// absolute path, written `{ netns = "lab" }`.
+    Netns(PathBuf),
+    /// Kernel sockets bound to the VRF master device with this name, written
+    /// `{ vrf = "vrf7" }`.
+    Vrf(String),
 }
 
 /// What resolves names missing from the static table.
@@ -501,44 +479,25 @@ options edns0 trust-ad
     }
 
     #[test]
-    fn comparison_transports_require_exactly_their_own_target() {
-        for (transport, target) in [
-            ("sukima", ""),
-            ("kernel", ""),
-            ("netns", "netns = 'lab'"),
-            ("vrf", "vrf = 'vrf7'"),
-        ] {
-            for fields in [
-                "",
-                "netns = 'lab'",
-                "vrf = 'vrf7'",
-                "netns = 'lab'\nvrf = 'vrf7'",
-            ] {
-                let text = format!("dns = []\n[experiment]\ntransport = '{transport}'\n{fields}");
-                let result = Config::validate(file(&text), &[]);
-                assert_eq!(result.is_ok(), fields == target, "{text}: {result:?}");
+    fn a_netns_name_is_found_under_run_netns_and_a_path_is_kept() {
+        let netns = |transport: &str| {
+            let text = format!("dns = []\n[experiment]\ntransport = {transport}");
+            match Config::validate(file(&text), &[])
+                .unwrap()
+                .experiment
+                .transport
+            {
+                Transport::Netns(path) => path,
+                other => panic!("{other:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn netns_accepts_names_and_absolute_paths_only() {
-        let config = |name: &str| {
-            let text = format!("dns = []\n[experiment]\ntransport = 'netns'\nnetns = '{name}'");
-            Config::validate(file(&text), &[])
         };
-        for (name, path) in [
-            ("lab", "/run/netns/lab"),
-            ("/proc/1/ns/net", "/proc/1/ns/net"),
-        ] {
-            assert_eq!(
-                config(name).unwrap().experiment.netns.as_deref(),
-                Some(Path::new(path))
-            );
-        }
-        for name in ["", ".", "..", "a/b", "../x"] {
-            assert!(config(name).is_err(), "{name}");
-        }
+        assert_eq!(netns("{ netns = 'lab' }"), Path::new("/run/netns/lab"));
+        assert_eq!(
+            netns("{ netns = '/proc/1/ns/net' }"),
+            Path::new("/proc/1/ns/net")
+        );
+        // A comparison transport names its target.
+        assert!(toml::from_str::<File>("[experiment]\ntransport = 'netns'").is_err());
     }
 
     #[test]

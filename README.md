@@ -105,8 +105,8 @@ To compare outbound connections, set `transport` under `[experiment]` in `sukima
 | --- | --- | --- |
 | `"sukima"` (default) | Userspace stack | Userspace stack |
 | `"kernel"` | Host network stack | Userspace stack |
-| `"netns"` | Network namespace named by `netns` | Same namespace |
-| `"vrf"` | VRF device named by `vrf` | Same VRF |
+| `{ netns = "<name or path>" }` | Network namespace | Same namespace |
+| `{ vrf = "<device>" }` | VRF master device | Same VRF |
 
 Set `resolver = "system"` to use the host's resolver with any transport.
 
@@ -114,12 +114,10 @@ This example sends outbound TCP and DNS queries through an existing network name
 
 ```toml
 [experiment]
-transport = "netns"
-netns = "lab"
+transport = { netns = "lab" }
 ```
 
-- `netns` accepts a name or an absolute path. Entering the namespace requires `CAP_SYS_ADMIN`.
-- For `transport = "vrf"`, set `vrf` to the VRF master device name.
+- `netns` accepts a name under `/run/netns` or an absolute path. Entering the namespace requires `CAP_SYS_ADMIN`.
 - With the default resolver, set `dns` at the top level. Otherwise `sukima` reads the host's `resolv.conf` at startup and may pick servers unreachable from the namespace or VRF.
 - If you also use `[[forward]]`, give the namespace or VRF a separate IP address. Otherwise XDP may divert replies to `sukima`'s userspace stack before they reach the kernel.
 

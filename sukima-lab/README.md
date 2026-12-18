@@ -37,6 +37,7 @@ Three names are reserved for groups. `all` selects all non-comparison scenarios 
 - Set `upstream` on the scenario itself. The lab manages `address`, `shared-ports` and `forward`.
 - Set `config.listen = false` or `config.socket = false` to disable that endpoint. The lab assigns the Unix socket path, so `false` is the only allowed `socket` override.
 - Set `config.dns = false` to omit the server list so sukima discovers it at startup.
+- Set `config.experiment.transport` to `"netns"` or `"vrf"` without a target. The lab creates the namespace or VRF with its own interface, `cmp0` at `192.0.2.11`, before `prepare`, and fills in its name.
 
 ### Placeholders
 
@@ -45,7 +46,6 @@ The lab expands placeholders in `upstream`, `prepare`, `config`, `dnsmasq` and `
 | Placeholder | Value |
 | --- | --- |
 | `{prefix}` | Run identifier, e.g. `c7`. |
-| `{netns}` | Name of a network namespace the lab creates before `prepare` if any field references it. |
 | `{listen}` | TCP listener address. |
 | `{socket}` | Per-run Unix socket path. |
 | `{forward}` | Forwarded address and port for an inbound scenario. |
@@ -84,7 +84,7 @@ Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). It checks a base
 
 - With no plan files, `--vm` selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
 - Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway scripts still share the Docker host's kernel.**
-- To run other plans in a VM, name them explicitly and select outbound curl scenarios without `comparison` or a `{netns}` placeholder. VM hosts support only the `sukima` and `kernel` transports. For example, `./sukima-lab/run.sh --vm sukima-lab/plans/matrix.toml --scenario reverse-tcp`.
+- To run other plans in a VM, name them explicitly and select outbound curl scenarios without `comparison`. VM hosts support only the `sukima` and `kernel` transports. For example, `./sukima-lab/run.sh --vm sukima-lab/plans/matrix.toml --scenario reverse-tcp`.
 
 The image build downloads QEMU and an Ubuntu kernel. Tests run offline. QEMU tries KVM first and falls back to software emulation (TCG) if KVM is unavailable. Each run boots a fresh diskless guest with one NIC connected by TAP to its gateway. Commands and logs use the serial port and a virtio-9p share of the run directory.
 

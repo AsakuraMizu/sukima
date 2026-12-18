@@ -9,7 +9,7 @@ use anyhow::{Context as _, bail};
 
 use super::{
     FORWARD_PORT, HOST_IP, LOCAL_SERVICE, ORIGIN_CA, SHARED_FORWARD_PORT, SHARED_PORTS, SUKIMA_IP,
-    SUKIMA_LISTEN,
+    SUKIMA_LISTEN, VRF,
 };
 use crate::case::{Scenario, Upstream};
 
@@ -18,8 +18,8 @@ pub struct RunConfig {
     pub probe: String,
     pub(super) prepare: Option<String>,
     pub(super) dnsmasq: Option<Vec<String>>,
-    /// Namespace to create before `prepare` if the scenario uses `{netns}`.
-    pub netns: Option<String>,
+    /// Namespace or VRF the lab creates for a comparison transport.
+    pub isolation: Option<Isolation>,
     pub(super) listen: Option<SocketAddr>,
     /// sukima's unix socket endpoint, kept in `/tmp` so deep
     /// repository paths do not exceed `SUN_LEN`.
@@ -27,6 +27,14 @@ pub struct RunConfig {
     /// Inbound endpoint that sukima forwards to [`LOCAL_SERVICE`].
     pub(super) forward: Option<SocketAddrV4>,
     pub(super) toml: String,
+}
+
+/// What a comparison transport sends through, which the lab creates.
+pub enum Isolation {
+    /// A network namespace with this name.
+    Netns(String),
+    /// The VRF [`VRF`].
+    Vrf,
 }
 
 impl RunConfig {
@@ -41,6 +49,7 @@ impl RunConfig {
             }
         });
         let mut config = merge(scenario, prefix, forward);
+        let isolation = isolate(&mut config, prefix)?;
         let listen_text = config
             .get("listen")
             .map(|v| v.as_str().context("listen must be an address or false"))
@@ -57,15 +66,10 @@ impl RunConfig {
             bail!("no enabled endpoint");
         }
 
-        let mut netns = None;
         let listen_text = listen.map(|addr: SocketAddr| addr.to_string());
         let forward_text = forward.map(|addr| addr.to_string());
-        let mut expand = |text: &str| -> anyhow::Result<String> {
+        let expand = |text: &str| -> anyhow::Result<String> {
             let mut text = text.replace("{prefix}", prefix);
-            if text.contains("{netns}") {
-                let name = netns.get_or_insert_with(|| format!("{prefix}-net"));
-                text = text.replace("{netns}", name);
-            }
             for (key, value) in [
                 ("{listen}", listen_text.as_deref()),
                 ("{socket}", socket.as_deref()),
@@ -79,14 +83,14 @@ impl RunConfig {
             }
             Ok(text)
         };
-        let upstream = scenario.upstream(&mut expand)?;
+        let upstream = scenario.upstream(expand)?;
         let probe = match (scenario.agent, scenario.probe.as_deref()) {
             (Some(_), None | Some("http://{listen}")) => expand("http://{listen}")?,
             (Some(_), _) => bail!("agent requires the reverse proxy base URL http://{{listen}}"),
             (None, Some(args)) => expand(args)?,
             (None, None) => bail!("missing curl probe"),
         };
-        let prepare = scenario.prepare.as_deref().map(&mut expand).transpose()?;
+        let prepare = scenario.prepare.as_deref().map(expand).transpose()?;
         let dnsmasq = scenario
             .dnsmasq
             .as_ref()
@@ -113,13 +117,38 @@ impl RunConfig {
             probe,
             prepare,
             dnsmasq,
-            netns,
+            isolation,
             listen,
             socket: socket.map(PathBuf::from),
             forward,
             toml,
         })
     }
+}
+
+/// Names the namespace or VRF that `experiment.transport` sends through, as
+/// sukima expects it, and returns what the lab must create for it.
+fn isolate(config: &mut toml::Table, prefix: &str) -> anyhow::Result<Option<Isolation>> {
+    let Some(transport) = config
+        .get_mut("experiment")
+        .and_then(|experiment| experiment.get_mut("transport"))
+    else {
+        return Ok(None);
+    };
+    let (isolation, target) = match transport.as_str() {
+        Some("sukima" | "kernel") => return Ok(None),
+        Some("netns") => {
+            let name = format!("{prefix}-net");
+            (Isolation::Netns(name.clone()), toml::toml! { netns = name })
+        }
+        Some("vrf") => (Isolation::Vrf, toml::toml! { vrf = VRF }),
+        _ => bail!(
+            "experiment.transport: expected \"sukima\", \"kernel\", \"netns\" or \"vrf\"; the lab \
+             creates and names the namespace or VRF"
+        ),
+    };
+    *transport = target.into();
+    Ok(Some(isolation))
 }
 
 fn merge(scenario: &Scenario, prefix: &str, forward: Option<SocketAddrV4>) -> toml::Table {
@@ -171,7 +200,7 @@ mod tests {
             name = "tls"
             upstream = "https://{prefix}.test"
             probe = "http://{listen}/v1/messages"
-            prepare = "ip -n {netns} link set lo up"
+            prepare = "ip -n {prefix}-net link set lo up"
             dnsmasq = ["--host-record={prefix}.test,198.51.100.2"]
             [config]
             listen = "127.0.0.1:7900"
@@ -179,7 +208,6 @@ mod tests {
             dns = false
             [config.experiment]
             transport = "netns"
-            netns = "{netns}"
             "#,
         )
         .unwrap();
@@ -193,8 +221,9 @@ mod tests {
         assert_eq!(config["upstream"].as_str(), Some("https://c7.test"));
         assert_eq!(run.dnsmasq.unwrap(), ["--host-record=c7.test,198.51.100.2"]);
         assert_eq!(run.prepare.unwrap(), "ip -n c7-net link set lo up");
+        assert!(matches!(run.isolation, Some(Isolation::Netns(ns)) if ns == "c7-net"));
         let experiment = &config["experiment"];
-        assert_eq!(experiment["netns"].as_str(), Some("c7-net"));
+        assert_eq!(experiment["transport"]["netns"].as_str(), Some("c7-net"));
         assert_eq!(experiment["upstream-ca"].as_str(), Some("/run/c7/ca.pem"));
     }
 }

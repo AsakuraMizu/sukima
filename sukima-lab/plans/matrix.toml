@@ -76,10 +76,8 @@ probe = "--unix-socket {socket} http://localhost/v1/messages"
 name = "netns-static-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "sh sukima-lab/netns.sh {netns}"
 [scenarios.config.experiment]
 transport = "netns"
-netns = "{netns}"
 resolver = "system"
 [scenarios.config.hosts]
 "example.com" = "198.51.100.2"
@@ -88,31 +86,20 @@ resolver = "system"
 name = "netns-system-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "sh sukima-lab/netns.sh {netns}"
-[scenarios.config.experiment]
-transport = "netns"
-netns = "{netns}"
-resolver = "system"
+config = { experiment = { transport = "netns", resolver = "system" } }
 
 [[scenarios]]
 name = "netns-dns-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "sh sukima-lab/netns.sh {netns}"
-[scenarios.config.experiment]
-transport = "netns"
-netns = "{netns}"
-resolver = "sukima"
+config = { experiment = { transport = "netns", resolver = "sukima" } }
 
-# The VRF uses a macvlan interface so the direct probe keeps the host's routes.
 [[scenarios]]
 name = "vrf-static-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "sh sukima-lab/vrf.sh"
 [scenarios.config.experiment]
 transport = "vrf"
-vrf = "vrf7"
 resolver = "system"
 [scenarios.config.hosts]
 "example.com" = "198.51.100.2"
@@ -121,21 +108,13 @@ resolver = "system"
 name = "vrf-system-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "sh sukima-lab/vrf.sh"
-[scenarios.config.experiment]
-transport = "vrf"
-vrf = "vrf7"
-resolver = "system"
+config = { experiment = { transport = "vrf", resolver = "system" } }
 
 [[scenarios]]
 name = "vrf-dns-unix"
 comparison = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
-prepare = "sh sukima-lab/vrf.sh"
-[scenarios.config.experiment]
-transport = "vrf"
-vrf = "vrf7"
-resolver = "sukima"
+config = { experiment = { transport = "vrf", resolver = "sukima" } }
 
 [[cases]]
 name = "baseline"
