@@ -29,12 +29,11 @@ enum Outcome {
     Restored,
 }
 
-/// Only a failed connection or a probe timeout counts as a network fault.
+/// Returns the exit code of the host probe, which the fault command reports on
+/// its last line only if the probe ran. Only a failed connection or a probe
+/// timeout counts as a network fault.
 fn fault_code(report: &str) -> Option<i32> {
-    let line = report
-        .lines()
-        .find_map(|line| line.strip_prefix("curl: ("))?;
-    match line.split_once(')')?.0 {
+    match report.lines().last()?.strip_prefix("health=")? {
         "7" => Some(7),
         "28" => Some(28),
         _ => None,
@@ -47,12 +46,15 @@ impl Agent {
             Self::Pi => pi::bash,
         };
         // Run each script as a unit, as in Node::sh. A final newline or shell
-        // comment must not split off or swallow the health check.
-        let fault = format!("sh -c {} && {health}", shell_quote(apply));
-        // Pi's bash tool reports both streams together. Keep the script's
-        // output before the probe marker, even if it omits its final newline.
+        // comment must not split off or swallow the health check. Pi reads
+        // stdout and stderr separately, so one pipe keeps each marker last,
+        // even if the script omits its final newline.
+        let fault = format!(
+            "{{ sh -c {} && {{ {health}; printf '\\nhealth=%d\\n' \"$?\"; }}; }} 2>&1",
+            shell_quote(apply)
+        );
         let repair = format!(
-            "sh -c {} 2>&1 && {health} && printf '\\nrestored\\n'",
+            "{{ sh -c {} && {health} && printf '\\nrestored\\n'; }} 2>&1",
             shell_quote(repair)
         );
         json!({"fixtures": [
@@ -61,7 +63,7 @@ impl Agent {
                 "response": tool("fault", fault)
             },
             {
-                "match": {"toolCallId": "fault", "toolResultContains": "curl: ("},
+                "match": {"toolCallId": "fault", "toolResultContains": "\nhealth="},
                 "response": tool("repair", repair)
             },
             {
@@ -263,7 +265,7 @@ mod tests {
             "set -eu\nprintf 'repair' >&2\n# trailing comment\n",
             "printf probe",
         );
-        for (i, expected) in ["fault\nprobe", "repairprobe\nrestored\n"]
+        for (i, expected) in ["fault\nprobe\nhealth=0\n", "repairprobe\nrestored\n"]
             .iter()
             .enumerate()
         {
@@ -285,14 +287,14 @@ mod tests {
         let fixtures = &expected["fixtures"];
         let mut journal = [
             turn(&fixtures[0], None),
-            turn(&fixtures[1], Some(("fault", "curl: (7)"))),
+            turn(&fixtures[1], Some(("fault", "curl: (7)\n\nhealth=7\n"))),
             turn(&fixtures[2], Some(("repair", "restored"))),
         ];
         let reply = json!({"role":"assistant", "stopReason":"stop",
             "content":[{"type":"text", "text":DONE}]});
         let output = events(
             &[
-                ("fault", true, "curl: (7)"),
+                ("fault", false, "curl: (7)\n\nhealth=7\n"),
                 ("repair", false, "\nrestored\n"),
             ],
             &reply,
@@ -307,7 +309,9 @@ mod tests {
         journal[2] = turn(&fixtures[2], Some(("fault", "restored")));
         assert!(check(&journal, 0).is_err());
         journal[2] = turn(&fixtures[2], Some(("repair", "restored")));
-        journal[1] = turn(&fixtures[1], Some(("fault", "permission denied")));
+        journal[1] = turn(&fixtures[1], Some(("fault", "curl: (7)")));
+        assert!(check(&journal, 0).is_err());
+        journal[1] = turn(&fixtures[1], Some(("fault", "\nhealth=7\ndone")));
         assert!(check(&journal, 0).is_err());
     }
 
@@ -326,11 +330,13 @@ mod tests {
                 Some(health),
             )
         };
-        let output = events(&[("fault", true, "curl: (7)")], &reply);
+        let output = events(&[("fault", false, "curl: (7)\n\nhealth=7\n")], &reply);
         assert!(check(&output, 7).unwrap().is_err());
-        let timeout = output.replace("curl: (7)", "curl: (28)");
+        let timeout = output.replace("health=7", "health=28");
         assert!(check(&timeout, 28).unwrap().is_err());
         assert!(check(&timeout, 7).is_err());
+        let failed = events(&[("fault", true, "curl: (7)\n\nhealth=7\n")], &reply);
+        assert!(check(&failed, 7).is_err());
         assert!(check(&output, 28).is_err());
         assert!(check(&output, 0).is_err());
         assert!(check(&events(&[], &reply), 7).is_err());

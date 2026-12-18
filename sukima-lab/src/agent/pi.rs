@@ -58,15 +58,15 @@ pub(super) fn outcome(output: &[u8], status: Option<i32>) -> anyhow::Result<Outc
     let messages = end["messages"]
         .as_array()
         .context("missing agent messages")?;
-    // Whether the tool failed, and its combined output.
-    let tool = |id: &str| {
+    // The output of a tool call that succeeded.
+    let succeeded = |id: &str| {
         let result = messages
             .iter()
             .find(|m| m["role"] == "toolResult" && m["toolCallId"] == id)?;
-        Some((
-            result["isError"] == true,
-            result["content"][0]["text"].as_str()?,
-        ))
+        if result["isError"] != false {
+            return None;
+        }
+        result["content"][0]["text"].as_str()
     };
     let replies: Vec<_> = messages
         .iter()
@@ -74,9 +74,8 @@ pub(super) fn outcome(output: &[u8], status: Option<i32>) -> anyhow::Result<Outc
         .collect();
     let last = replies.last().context("no agent reply")?;
     if last["stopReason"] == "error" {
-        let code = tool("fault")
-            .filter(|&(error, _)| error)
-            .and_then(|(_, text)| fault_code(text))
+        let code = succeeded("fault")
+            .and_then(fault_code)
             .context("missing host probe failure in pi output")?;
         ensure!(
             replies.len() == 2
@@ -90,8 +89,8 @@ pub(super) fn outcome(output: &[u8], status: Option<i32>) -> anyhow::Result<Outc
     }
     // aimock's normalized journal drops the tool's error flag.
     ensure!(
-        tool("repair").is_some_and(|(error, _)| !error),
-        "missing or failed repair tool result"
+        succeeded("fault").is_some() && succeeded("repair").is_some(),
+        "missing or failed tool result"
     );
     ensure!(
         last["stopReason"] == "stop" && last["content"][0]["text"] == DONE,
