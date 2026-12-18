@@ -1,7 +1,7 @@
 # The agent reports the failed host probe to get the repair command.
 [[scenarios]]
 name = "agent-reverse-tcp"
-agent = "claude-code"
+agent = "pi"
 timeout_secs = 20
 
 [[cases]]

@@ -1,7 +1,7 @@
 //! Run the same recovery conversation on two fresh hosts. Only the model
 //! endpoint changes. Commands always use the host network.
 
-mod cc;
+mod pi;
 
 use std::{fs, path::Path, time::Duration};
 
@@ -20,7 +20,7 @@ const DONE: &str = "Host connectivity restored.";
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Agent {
-    ClaudeCode,
+    Pi,
 }
 
 /// What the client observed, checked separately against aimock and the host.
@@ -44,13 +44,13 @@ fn fault_code(report: &str) -> Option<i32> {
 impl Agent {
     fn conversation(self, apply: &str, repair: &str, health: &str) -> Value {
         let tool = match self {
-            Self::ClaudeCode => cc::bash,
+            Self::Pi => pi::bash,
         };
         // Run each script as a unit, as in Node::sh. A final newline or shell
         // comment must not split off or swallow the health check.
         let fault = format!("sh -c {} && {health}", shell_quote(apply));
-        // Claude Code appends stderr to stdout. Keep both streams before the
-        // probe marker, even if the script omits its final newline.
+        // Pi's bash tool reports both streams together. Keep the script's
+        // output before the probe marker, even if it omits its final newline.
         let repair = format!(
             "sh -c {} 2>&1 && {health} && printf '\\nrestored\\n'",
             shell_quote(repair)
@@ -75,7 +75,7 @@ impl Agent {
 
     fn client_script(self, base: &str, timeout: Duration) -> String {
         let command = match self {
-            Self::ClaudeCode => cc::command(base),
+            Self::Pi => pi::command(base),
         };
         // When timeout exits as PID 1, the kernel also kills detached tools.
         // The outer sukima PID means nothing inside the new PID namespace.
@@ -160,7 +160,7 @@ unshare --pid --fork --kill-child --mount-proc timeout -k 2 {seconds} sh -c {}"#
         health: Option<i32>,
     ) -> anyhow::Result<Probe> {
         let outcome = match self {
-            Self::ClaudeCode => cc::outcome(output, status)?,
+            Self::Pi => pi::outcome(output, status)?,
         };
         // Match the main conversation, excluding warmups and helper requests.
         let turns: Vec<_> = entries
@@ -227,7 +227,7 @@ fn report<'a>(turn: &'a Value, id: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent::ClaudeCode, *};
+    use super::{Agent::Pi, *};
 
     fn turn(fixture: &Value, result: Option<(&str, &str)>) -> Value {
         let mut messages = vec![json!({"role":"user", "content":PROMPT})];
@@ -237,9 +237,28 @@ mod tests {
         json!({"body":{"messages":messages}, "response":{"status":200, "fixture":fixture}})
     }
 
+    /// Returns pi's final events for one call per tool result `(id, isError,
+    /// output)`, then `reply`.
+    fn events(tools: &[(&str, bool, &str)], reply: &Value) -> String {
+        let mut messages = vec![json!({"role":"user", "content":[{"type":"text", "text":PROMPT}]})];
+        for &(id, error, text) in tools {
+            messages.push(json!({"role":"assistant", "stopReason":"toolUse"}));
+            messages.push(
+                json!({"role":"toolResult", "toolCallId":id, "isError":error,
+                "content":[{"type":"text", "text":text}]}),
+            );
+        }
+        messages.push(reply.clone());
+        let end = json!({"type":"agent_end", "willRetry":false, "messages":messages});
+        format!(
+            "{end}\n{}",
+            json!({"type":"agent_settled", "aborted":false})
+        )
+    }
+
     #[test]
     fn multiline_scripts_finish_before_the_probe() {
-        let fixtures = ClaudeCode.conversation(
+        let fixtures = Pi.conversation(
             "set -eu\necho 'fault'\n",
             "set -eu\nprintf 'repair' >&2\n# trailing comment\n",
             "printf probe",
@@ -262,20 +281,24 @@ mod tests {
 
     #[test]
     fn recovery_requires_both_tool_results_and_a_working_host() {
-        let expected = ClaudeCode.conversation("break", "fix", "check");
+        let expected = Pi.conversation("break", "fix", "check");
         let fixtures = &expected["fixtures"];
         let mut journal = [
             turn(&fixtures[0], None),
             turn(&fixtures[1], Some(("fault", "curl: (7)"))),
             turn(&fixtures[2], Some(("repair", "restored"))),
         ];
-        let tool = json!({"message":{"content":[{
-            "type":"tool_result", "tool_use_id":"repair", "is_error":false, "content":"restored"
-        }]}});
-        let result = json!({"type":"result", "is_error":false, "result":DONE});
-        let output = format!("{tool}\n{result}");
+        let reply = json!({"role":"assistant", "stopReason":"stop",
+            "content":[{"type":"text", "text":DONE}]});
+        let output = events(
+            &[
+                ("fault", true, "curl: (7)"),
+                ("repair", false, "\nrestored\n"),
+            ],
+            &reply,
+        );
         let check = |entries: &[Value], health| {
-            ClaudeCode.verify(&expected, entries, output.as_bytes(), Some(0), Some(health))
+            Pi.verify(&expected, entries, output.as_bytes(), Some(0), Some(health))
         };
         assert!(check(&journal, 0).unwrap().is_ok());
         assert!(check(&[], 0).is_err());
@@ -290,30 +313,27 @@ mod tests {
 
     #[test]
     fn direct_failure_requires_local_evidence_of_the_fault() {
-        let expected = ClaudeCode.conversation("break", "fix", "check");
+        let expected = Pi.conversation("break", "fix", "check");
         let journal = [turn(&expected["fixtures"][0], None)];
-        let tool = json!({"message":{"content":[{
-            "type":"tool_result", "tool_use_id":"fault", "is_error":true, "content":"curl: (7)"
-        }]}});
-        let result = json!({"type":"result", "is_error":true, "num_turns":2,
-            "result":"API Error: Connection error."});
+        let reply = json!({"role":"assistant", "stopReason":"error", "content":[],
+            "errorMessage":"Connection error.: connect ENETUNREACH 198.51.100.2:80"});
         let check = |output: &str, health| {
-            ClaudeCode.verify(
+            Pi.verify(
                 &expected,
                 &journal,
                 output.as_bytes(),
-                Some(1),
+                Some(0),
                 Some(health),
             )
         };
-        let output = format!("{tool}\n{result}");
+        let output = events(&[("fault", true, "curl: (7)")], &reply);
         assert!(check(&output, 7).unwrap().is_err());
         let timeout = output.replace("curl: (7)", "curl: (28)");
         assert!(check(&timeout, 28).unwrap().is_err());
         assert!(check(&timeout, 7).is_err());
         assert!(check(&output, 28).is_err());
         assert!(check(&output, 0).is_err());
-        assert!(check(&result.to_string(), 7).is_err());
+        assert!(check(&events(&[], &reply), 7).is_err());
         assert!(check(&output.replace("Connection error", "Invalid API key"), 7).is_err());
     }
 }

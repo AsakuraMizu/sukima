@@ -12,8 +12,9 @@ RUN curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.26.0 PNPM_NO
     && pnpm runtime set node 26.14.0 -g
 # The origin's model API mock.
 RUN pnpm add -g @copilotkit/aimock@1.49.1
-# The opt-in recovery scenario runs Claude Code against the local mock.
-RUN pnpm add -g @anthropic-ai/claude-code@2.1.2
+# The opt-in recovery scenario runs pi against the local mock. Pi's Google provider pulls in
+# protobufjs, whose install script pi does not need.
+RUN pnpm add -g --allow-build='!protobufjs' @earendil-works/pi-coding-agent@1.10.0
 
 # Only built with --target vm.
 FROM lab AS vm

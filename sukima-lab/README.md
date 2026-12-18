@@ -43,7 +43,7 @@ Three names are reserved for groups. `all` selects all non-comparison scenarios 
 | `timeout_secs` | `3` | Timeout per request or agent session in seconds (at least 1). `--timeout` takes precedence. |
 | `comparison` | `false` | Check the channel before the fault and measure reachability afterwards. Restart sukima after the check to clear its DNS cache unless the case sets `warmup = true`. |
 | `in_flight` | `false` | Apply the fault after the first SSE delta and check both the ongoing reply and a new request. Requires `inbound` and `comparison` to be off. |
-| `agent` | None | Set to `"claude-code"` to run one [agent session](#agent-recovery) per path. The model API uses `http://{listen}` through sukima. Use an outbound HTTP scenario with both `comparison` and `in_flight` off. |
+| `agent` | None | Set to `"pi"` to run one [agent session](#agent-recovery) per path. The model API uses `http://{listen}` through sukima. Use an outbound HTTP scenario with both `comparison` and `in_flight` off. |
 | `nic` | `"virtio"` | VM host NIC model: `"virtio"`, `"igb"` or `"e1000e"`. Other models get a single-queue TAP. Requires `requires_vm = true`. |
 
 ### Configuration overrides
@@ -103,9 +103,9 @@ Run `./sukima-lab/run.sh --scenario agent` to test agent recovery. The lab skips
 
 The lab runs the same conversation twice against a local aimock using a dummy API key, once directly and once through sukima. Each session has its own host, PID namespace, home, working directory and temporary directory. Only model API requests go through sukima, so commands run by the agent still see the host's network failure.
 
-The `agent-reverse-tcp` scenario selects Claude Code with `agent = "claude-code"`. After the agent deletes the default route, the direct session loses contact with aimock. Through sukima, the agent reports the curl error, receives the repair command and reports a successful probe.
+The `agent-reverse-tcp` scenario selects [pi](https://github.com/earendil-works/pi) with `agent = "pi"`. After the agent deletes the default route, the direct session loses contact with aimock. Through sukima, the agent reports the curl error, receives the repair command and reports a successful probe.
 
-The lab checks the conversation in aimock's journal and independently verifies connectivity from the host. Each run's `direct/` and `sukima/` directories contain `journal.json` and the client trace (`agent.jsonl`).
+The lab checks the conversation in aimock's journal and independently verifies connectivity from the host. Each run's `direct/` and `sukima/` directories contain `journal.json` and pi's JSON event stream (`agent.jsonl`).
 
 ## VM hosts
 
