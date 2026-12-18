@@ -23,7 +23,7 @@ mod config;
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::fs::FileTypeExt as _,
+    os::unix::{fs::FileTypeExt as _, process::ExitStatusExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -475,6 +475,22 @@ impl Topology {
             bail!("sukima exited with {status}");
         }
         Ok(())
+    }
+
+    /// Returns sukima's exit status once it has exited, 128 plus the signal
+    /// if a signal ended it, as a shell reports it.
+    pub fn sukima_exit(&mut self) -> anyhow::Result<Option<i32>> {
+        if let Some(guest) = &self.host.guest {
+            return guest.sukima_exit();
+        }
+        let Some(child) = &mut self.sukima else {
+            return Ok(None);
+        };
+        Ok(child.try_wait()?.map(|status| {
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
+        }))
     }
 
     /// Preserve the preflight log and discard its process-local DNS cache.

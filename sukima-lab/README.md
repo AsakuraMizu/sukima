@@ -45,6 +45,7 @@ Three names are reserved for groups. `all` selects all non-comparison scenarios 
 | `in_flight` | `false` | Apply the fault after the first SSE delta and check both the ongoing reply and a new request. Requires `inbound` and `comparison` to be off. |
 | `agent` | None | Set to `"pi"` to run one [agent session](#agent-recovery) per path. The model API uses `http://{listen}` through sukima. Use an outbound HTTP scenario with both `comparison` and `in_flight` off. |
 | `nic` | `"virtio"` | VM host NIC model: `"virtio"`, `"igb"` or `"e1000e"`. Other models get a single-queue TAP. Requires `requires_vm = true`. |
+| `refused` | None | Expect sukima to exit at startup with this text in its log instead of listening, and the direct request to still complete. The sukima probe then reports whether it did. Requires an outbound curl scenario without `comparison` or `in_flight`, and baseline cases only. |
 
 ### Configuration overrides
 
@@ -66,15 +67,16 @@ The lab expands placeholders in `upstream`, `prepare`, `config`, `dnsmasq` and `
 
 ## Cases
 
-Each `[[cases]]` entry runs in a fresh topology. A case with neither `apply` nor `gw` is a baseline and requires a successful direct request.
+Each `[[cases]]` entry runs in a fresh topology. A case with none of `apply`, `gw` and `origin` is a baseline and requires a successful direct request.
 
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `name` | Required | Case name matched by `--filter`. |
 | `warmup` | `false` | Send a request before the fault and retain the channel's caches. An in-flight request already warms the channel. |
 | `apply` | None | Shell script to run on the host after sukima starts (`$SUKIMA_PID`), or on the agent's first turn, where `$SUKIMA_PID` is unset. |
-| `repair` | Required for agents | Command to restore connectivity after `apply`. Requires `apply` without `gw` or `warmup`. |
+| `repair` | Required for agents | Command to restore connectivity after `apply`. Requires `apply` without `gw`, `origin` or `warmup`. |
 | `gw` | None | Shell script to run on the gateway after `apply`. |
+| `origin` | None | Shell script to run on the origin after `gw`. |
 | `direct_reachable` | `false` | Expect direct access to survive the fault in all scenarios (`true`) or only in the named ones (`{ scenarios = ["forward-tcp"] }`). |
 | `known` | None | Expect a channel failure, which in an `in_flight` scenario may be the reply in flight alone. Give a `reason` and optionally a list of `scenarios` to limit where it applies. |
 
@@ -112,7 +114,7 @@ The lab checks the conversation in aimock's journal and independently verifies c
 Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). Its scenarios run sukima in generic and native XDP mode on virtio, in native mode on igb, and with `--scenario all` in generic mode on e1000e, whose `prepare` checks that native mode refuses to start there. Its cases change kernel-wide state (receive budgets, the wall clock), rebind the NIC driver, change channels, MTU and offloads, break routing and the firewall together, or make every hook on the device drop.
 
 - With no plan files, `--vm` selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
-- Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway scripts still share the Docker host's kernel.**
+- Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway and origin scripts still share the Docker host's kernel.**
 - To run other plans in a VM, name them explicitly and select outbound curl scenarios without `comparison`. VM hosts support only the `sukima` and `kernel` transports. For example, `./sukima-lab/run.sh --vm sukima-lab/plans/matrix.toml --scenario reverse-tcp`.
 
 The image build downloads QEMU and an Ubuntu kernel. Tests run offline. QEMU tries KVM first and falls back to software emulation (TCG) if KVM is unavailable. Each run boots a fresh diskless guest with one NIC connected by TAP to its gateway. Commands and logs use the serial port and a virtio-9p share of the run directory.
@@ -133,4 +135,4 @@ On failure or Ctrl-C, the guest is discarded. Check `console.log` for boot messa
 | `invalid` | Direct access differed from the case's expectation, even in a comparison. | No |
 | `error` | The lab could not complete the run. | No |
 
-In `target/sukima-lab/results.json`, `probes.direct`, `probes.sukima` and, when applicable, `probes.in_flight` contain `null` on success or an error message on failure.
+In `target/sukima-lab/results.json`, `probes.direct`, `probes.sukima` and, when applicable, `probes.in_flight` contain `null` on success or an error message on failure. In a `refused` scenario, `probes.sukima` says why sukima did not refuse to start as expected.

@@ -124,6 +124,13 @@ impl Guest {
             next: AtomicU64::new(0),
         };
         guest.wait_for(&guest.control.join("ready"), Duration::from_secs(180))?;
+        // The init script lists the links it booted with.
+        let links = fs::read_to_string(guest.control.join("interfaces.txt"))?;
+        let names: Vec<&str> = links
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        ensure!(names == ["lo", "eth0"], "guest booted with links {names:?}");
         Ok(guest)
     }
 
@@ -151,12 +158,22 @@ impl Guest {
 
     pub fn check_sukima(&self) -> anyhow::Result<()> {
         self.check_qemu()?;
-        let done = self.control.join("sukima.done");
-        if done.try_exists()? {
-            let code = fs::read_to_string(done)?;
-            bail!("guest sukima exited with status {}", code.trim());
+        if let Some(code) = self.sukima_exit()? {
+            bail!("guest sukima exited with status {code}");
         }
         Ok(())
+    }
+
+    /// Returns sukima's exit status once the guest has recorded it.
+    pub fn sukima_exit(&self) -> anyhow::Result<Option<i32>> {
+        let done = self.control.join("sukima.done");
+        if !done.try_exists()? {
+            return Ok(None);
+        }
+        let code = fs::read_to_string(done)?;
+        Ok(Some(
+            code.trim().parse().context("read guest sukima status")?,
+        ))
     }
 
     /// Direct and proxied requests can run at the same time. Serialize only

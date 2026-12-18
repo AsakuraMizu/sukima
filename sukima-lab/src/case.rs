@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::Agent,
-    topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology},
+    topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, SUKIMA_LOG, Topology},
     vm::Nic,
 };
 
@@ -44,24 +44,27 @@ impl Plan {
     /// Reads and checks the plan file at `path`.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .with_context(|| format!("plan name of {}", path.display()))?;
+        Self::parse(name, &text).with_context(|| format!("load {}", path.display()))
+    }
+
+    /// Parses and checks the plan `name` from its file's `text`.
+    fn parse(name: &str, text: &str) -> anyhow::Result<Self> {
         let File {
             requires_vm,
             scenarios,
             cases,
-        } = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        let name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .with_context(|| format!("plan name of {}", path.display()))?
-            .to_owned();
+        } = toml::from_str(text).context("parse")?;
         let plan = Self {
-            name,
+            name: name.to_owned(),
             requires_vm,
             scenarios,
             cases,
         };
-        plan.check()
-            .with_context(|| format!("check {}", path.display()))?;
+        plan.check().context("check")?;
         Ok(plan)
     }
 
@@ -85,12 +88,26 @@ impl Plan {
             bail!("plan has no scenarios");
         }
         let has_agent = self.scenarios.iter().any(|s| s.agent.is_some());
+        let has_refused = self.scenarios.iter().any(|s| s.refused.is_some());
         for case in &self.cases {
             if has_agent && case.repair.is_none() {
                 bail!("case {}: agent recovery requires repair", case.name);
             }
-            if case.repair.is_some() && (case.apply.is_none() || case.gw.is_some() || case.warmup) {
+            if case.repair.is_some()
+                && (case.apply.is_none()
+                    || case.gw.is_some()
+                    || case.origin.is_some()
+                    || case.warmup)
+            {
                 bail!("case {}: repair requires apply alone", case.name);
+            }
+            // sukima never runs, so nothing can be applied to it or expected of
+            // it.
+            if has_refused && (!case.is_baseline() || case.warmup || case.known.is_some()) {
+                bail!(
+                    "case {}: a refused scenario allows baseline cases only",
+                    case.name
+                );
             }
             let known = case.known.as_ref().and_then(|k| k.scenarios.as_deref());
             let direct_reachable = match &case.direct_reachable {
@@ -173,6 +190,9 @@ pub struct Scenario {
     pub agent: Option<Agent>,
     /// The VM host's NIC model, virtio by default.
     pub nic: Option<Nic>,
+    /// Expect sukima to exit during startup with this text in its log, and
+    /// the direct request to still complete.
+    pub refused: Option<String>,
 }
 
 /// One endpoint for the origin server, its certificate and both request paths.
@@ -213,6 +233,14 @@ impl Scenario {
         }
         if self.comparison && self.in_flight {
             bail!("comparison cannot be combined with in_flight");
+        }
+        if self.refused.is_some()
+            && (self.inbound || self.in_flight || self.comparison || self.agent.is_some())
+        {
+            bail!("refused requires an outbound curl scenario without comparison or in_flight");
+        }
+        if self.refused.as_deref() == Some("") {
+            bail!("refused needs the text sukima's startup error contains");
         }
         // Catch invalid placeholders before creating any nodes.
         let config = RunConfig::new(self, "c0", Path::new("."))?;
@@ -294,10 +322,12 @@ pub struct Case {
     pub repair: Option<String>,
     /// Shell script run on the gateway after any host script.
     gw: Option<String>,
+    /// Shell script run on the origin after any gateway script.
+    origin: Option<String>,
     /// Warm the channel and keep its DNS and neighbor caches across the fault.
     #[serde(default)]
     warmup: bool,
-    /// Where the direct request still completes after `apply` and `gw`. Most
+    /// Where the direct request still completes after the scripts. Most
     /// cases are meant to break the host. A mismatch invalidates the run.
     #[serde(default)]
     direct_reachable: DirectReachable,
@@ -346,9 +376,14 @@ impl Case {
         }
     }
 
+    /// Whether the case changes nothing, so the direct request must complete.
+    fn is_baseline(&self) -> bool {
+        self.apply.is_none() && self.gw.is_none() && self.origin.is_none()
+    }
+
     /// Returns whether the direct request should complete in `scenario`.
     pub fn expects_direct(&self, scenario: &Scenario) -> bool {
-        (self.apply.is_none() && self.gw.is_none())
+        self.is_baseline()
             || match &self.direct_reachable {
                 DirectReachable::Everywhere(reachable) => *reachable,
                 DirectReachable::In(scope) => scope.scenarios.contains(&scenario.name),
@@ -356,7 +391,9 @@ impl Case {
     }
 
     /// Builds a fresh topology under `prefix`, starts sukima, applies the case
-    /// and sends model API requests directly and as `scenario` says.
+    /// and sends model API requests directly and as `scenario` says. In a
+    /// refused scenario, the sukima probe instead says whether sukima refused
+    /// to start as expected.
     pub fn run(
         &self,
         scenario: &Scenario,
@@ -377,7 +414,6 @@ impl Case {
         fs::write(&request, request_json())?;
         let mut topology =
             Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm, timeout)?;
-        topology.start_sukima(&env.sukima)?;
         let cacert = topology
             .ca
             .as_deref()
@@ -419,6 +455,20 @@ impl Case {
                 )),
             })
         };
+        let direct_target = if scenario.inbound {
+            format!("http://{HOST_IP}:{}{MESSAGES}", LOCAL_SERVICE.port())
+        } else {
+            shell_quote(&format!("{}{MESSAGES}", topology.config.upstream.url))
+        };
+        if let Some(expected) = &scenario.refused {
+            let sukima = refusal(&mut topology, &env.sukima, expected, &dir.join(SUKIMA_LOG))?;
+            return Ok(Paths {
+                direct: probe(&topology.host, "direct", &direct_target)?,
+                sukima,
+                in_flight: None,
+            });
+        }
+        topology.start_sukima(&env.sukima)?;
         if !scenario.in_flight && (scenario.comparison || self.warmup) {
             let client = if scenario.inbound {
                 &topology.origin
@@ -440,6 +490,9 @@ impl Case {
             if let Some(script) = &self.gw {
                 topology.gw.run(script).context("apply on gateway")?;
             }
+            if let Some(script) = &self.origin {
+                topology.origin.run(script).context("apply on origin")?;
+            }
             Ok(())
         };
         let in_flight = if scenario.in_flight {
@@ -454,16 +507,10 @@ impl Case {
             apply()?;
             None
         };
-        let (client, direct_target) = if scenario.inbound {
-            (
-                &topology.origin,
-                format!("http://{HOST_IP}:{}{MESSAGES}", LOCAL_SERVICE.port()),
-            )
+        let client = if scenario.inbound {
+            &topology.origin
         } else {
-            (
-                &topology.host,
-                shell_quote(&format!("{}{MESSAGES}", topology.config.upstream.url)),
-            )
+            &topology.host
         };
         let paths = thread::scope(|s| {
             let direct = s.spawn(|| probe(client, "direct", &direct_target));
@@ -478,6 +525,27 @@ impl Case {
         topology.check_sukima()?;
         Ok(paths)
     }
+}
+
+/// Starts sukima expecting it to exit during startup with `expected` in its
+/// `log`, and says whether it did.
+fn refusal(
+    topology: &mut Topology,
+    binary: &Path,
+    expected: &str,
+    log: &Path,
+) -> anyhow::Result<Probe> {
+    if topology.start_sukima(binary).is_ok() {
+        return Ok(Err("sukima started instead of refusing".to_owned()));
+    }
+    Ok(match topology.sukima_exit()? {
+        None => Err("sukima neither listened nor exited".to_owned()),
+        Some(0) => Err("sukima exited with status 0".to_owned()),
+        Some(_) if !fs::read_to_string(log)?.contains(expected) => {
+            Err(format!("sukima exited without logging {expected:?}"))
+        }
+        Some(_) => Ok(()),
+    })
 }
 
 /// Returns why each failed request of a parallel curl failed, in request
@@ -618,5 +686,51 @@ mod tests {
         ] {
             assert!(parse(url).is_err(), "{url}");
         }
+    }
+
+    /// Parses a VM plan with one scenario and one case, each extended by the
+    /// given TOML lines.
+    fn plan(scenario: &str, case: &str) -> anyhow::Result<Plan> {
+        Plan::parse(
+            "test",
+            &format!(
+                "requires_vm = true\n[[scenarios]]\nname = 's'\nprobe = 'http://{{listen}}'\n\
+                 {scenario}\n[[cases]]\nname = 'c'\n{case}\n"
+            ),
+        )
+    }
+
+    #[test]
+    fn refused_scenarios_take_baseline_cases_only() {
+        let refused = "refused = 'in native mode'";
+        plan(refused, "").unwrap();
+        // Any log would contain an empty text.
+        assert!(plan("refused = ''", "").is_err());
+        for case in [
+            "apply = 'true'",
+            "gw = 'true'",
+            "origin = 'true'",
+            "warmup = true",
+            "known = { reason = 'r' }",
+        ] {
+            plan("", case).unwrap();
+            assert!(plan(refused, case).is_err(), "{case}");
+        }
+        for scenario in ["inbound = true", "in_flight = true", "comparison = true"] {
+            plan(scenario, "").unwrap();
+            assert!(
+                plan(&format!("{refused}\n{scenario}"), "").is_err(),
+                "{scenario}"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_scripts_are_faults() {
+        let one = plan("", "origin = 'true'").unwrap();
+        assert!(!one.cases[0].expects_direct(&one.scenarios[0]));
+        // Agent recovery repairs what the host script alone broke.
+        plan("", "apply = 'true'\nrepair = 'true'").unwrap();
+        assert!(plan("", "apply = 'true'\nrepair = 'true'\norigin = 'true'").is_err());
     }
 }
