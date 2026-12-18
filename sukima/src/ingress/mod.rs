@@ -342,9 +342,7 @@ impl<S: AsyncRead> AsyncRead for Buffered<S> {
         }
         let dst = buf.as_uninit();
         let n = pending.len().min(dst.len());
-        for (dst, &src) in dst.iter_mut().zip(&pending[..n]) {
-            dst.write(src);
-        }
+        dst[..n].write_copy_of_slice(&pending[..n]);
         // SAFETY: the first `n` bytes were initialized above.
         unsafe { buf.set_len(n) };
         self.pos += n;

@@ -77,10 +77,7 @@ impl Stack {
             // bound to it.
             let listened = state.listeners.iter().map(|listener| listener.port);
             let local = state
-                .free_port(state.next_tcp_port, listened, |socket| match socket {
-                    AnySocket::Tcp(s) => s.local_endpoint().map(|endpoint| endpoint.port),
-                    _ => None,
-                })
+                .free_port(state.next_tcp_port, listened, tcp_port)
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::AddrInUse, "every local TCP port is in use")
                 })?;
@@ -154,10 +151,10 @@ impl Stack {
                 format!("port {port} is already listened on"),
             ));
         }
-        let is_used = state.sockets.iter().any(|(_, socket)| {
-            matches!(socket, AnySocket::Tcp(socket)
-                if socket.local_endpoint().is_some_and(|local| local.port == port))
-        });
+        let is_used = state
+            .sockets
+            .iter()
+            .any(|(_, socket)| tcp_port(socket) == Some(port));
         if is_used {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -374,6 +371,14 @@ fn listener(listeners: &mut [Listener], port: u16) -> &mut Listener {
         .expect("a listener stays registered until its TcpListener is dropped")
 }
 
+/// Returns the local port of `socket` if it is a TCP socket with one.
+fn tcp_port(socket: &AnySocket<'_>) -> Option<u16> {
+    match socket {
+        AnySocket::Tcp(socket) => socket.local_endpoint().map(|local| local.port),
+        _ => None,
+    }
+}
+
 /// Returns whether another socket still holds the connection that the socket
 /// `handle` just took a SYN for, in any state but CLOSED and LISTEN: TIME-WAIT
 /// included, since the stack keeps such a socket to acknowledge retransmitted
@@ -476,9 +481,7 @@ impl AsyncRead for TcpStream {
             self.0.with(|socket| {
                 let n = socket.recv(|data| {
                     let n = data.len().min(dst.len());
-                    for (dst, &src) in dst.iter_mut().zip(&data[..n]) {
-                        dst.write(src);
-                    }
+                    dst[..n].write_copy_of_slice(&data[..n]);
                     (n, n)
                 });
                 match n {
@@ -578,9 +581,8 @@ impl Socket {
         let mut state = self.stack.state.borrow_mut();
         let tail = state.tails.get_mut(&self.handle)?;
         let n = tail.len().min(dst.len());
-        for (dst, src) in dst.iter_mut().zip(tail.drain(..n)) {
-            dst.write(src);
-        }
+        dst[..n].write_copy_of_slice(&tail[..n]);
+        tail.drain(..n);
         Some(n)
     }
 }
@@ -1193,10 +1195,7 @@ mod tests {
             .borrow()
             .sockets
             .iter()
-            .filter_map(|(_, socket)| match socket {
-                AnySocket::Tcp(s) => s.local_endpoint().map(|local| local.port),
-                _ => None,
-            })
+            .filter_map(|(_, socket)| tcp_port(socket))
             .collect();
         ports.sort_unstable();
         ports

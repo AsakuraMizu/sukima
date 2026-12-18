@@ -277,8 +277,8 @@ impl Cache {
         // The name as given, not the key: DNS validates it.
         match query(name).await {
             Ok(answer) => {
-                debug!("resolved {name} to {:?} for {:?}", answer.addrs, answer.ttl);
-                let addr = answer.addrs[0];
+                debug!("resolved {name} to {} for {:?}", answer.addr, answer.ttl);
+                let addr = answer.addr;
                 let refresh = Instant::now() + answer.ttl.clamp(MIN_TTL, MAX_TTL);
                 self.insert(key, Entry { addr, refresh });
                 Ok(addr)
@@ -415,7 +415,7 @@ mod tests {
 
     fn found(addr: Ipv4Addr, ttl: u64) -> Result<dns::Answer, dns::Error> {
         Ok(dns::Answer {
-            addrs: vec![addr, ADDR2],
+            addr,
             ttl: Duration::from_secs(ttl),
         })
     }

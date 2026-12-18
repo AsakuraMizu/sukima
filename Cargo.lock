@@ -1555,7 +1555,6 @@ dependencies = [
  "aya",
  "aya-build",
  "bytes",
- "cargo_metadata",
  "compio",
  "compio-tls",
  "cyper-core",

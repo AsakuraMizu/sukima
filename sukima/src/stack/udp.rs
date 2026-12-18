@@ -91,9 +91,7 @@ impl UdpSocket {
             self.with(|socket| match socket.recv() {
                 Ok((data, meta)) => {
                     let n = data.len().min(dst.len());
-                    for (dst, &src) in dst.iter_mut().zip(&data[..n]) {
-                        dst.write(src);
-                    }
+                    dst[..n].write_copy_of_slice(&data[..n]);
                     let IpAddress::Ipv4(ip) = meta.endpoint.addr;
                     Poll::Ready((n, SocketAddrV4::new(ip, meta.endpoint.port)))
                 }

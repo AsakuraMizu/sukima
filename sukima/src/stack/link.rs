@@ -6,7 +6,7 @@ use std::{
     io,
     net::Ipv4Addr,
     ops::RangeInclusive,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd},
 };
 
 use anyhow::Context as _;
@@ -209,8 +209,7 @@ fn drift(interface: &str, queues: usize, mac: EthernetAddress) -> io::Result<Opt
 
 /// Link notifications from the kernel.
 pub(super) struct Events {
-    socket: Socket,
-    ready: PollFd<OwnedFd>,
+    socket: PollFd<Socket>,
     buf: Vec<u8>,
 }
 
@@ -252,18 +251,15 @@ impl Events {
         socket.bind(&SocketAddr::new(0, 0))?;
         socket.add_membership(libc::RTNLGRP_LINK)?;
         socket.set_non_blocking(true)?;
-        // PollFd owns what it polls, so it gets a duplicate of the socket.
-        let ready = PollFd::new(socket.as_fd().try_clone_to_owned()?)?;
         Ok(Self {
-            socket,
-            ready,
+            socket: PollFd::new(socket)?,
             buf: Vec::with_capacity(64 * 1024),
         })
     }
 
     /// Resolves when notifications are pending.
     pub(super) async fn ready(&self) -> io::Result<()> {
-        self.ready.read_ready().await
+        self.socket.read_ready().await
     }
 
     /// Reads the pending notifications and returns what they say about the

@@ -70,11 +70,11 @@ impl Socket for kernel::UdpSocket {
     }
 }
 
-/// Addresses a name resolved to.
+/// The address a name resolved to.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answer {
-    /// Never empty.
-    pub addrs: Vec<Ipv4Addr>,
+    /// The first A record's.
+    pub addr: Ipv4Addr,
     /// How long the answer may be reused: the smallest TTL of the addresses
     /// and the CNAME records leading to them.
     pub ttl: Duration,
@@ -296,8 +296,8 @@ fn read(
     })
 }
 
-/// Collects the A records of `name` from the answer section, which starts at
-/// `answers`, following CNAME records in any order.
+/// Takes the first A record of `name` from the answer section, which starts
+/// at `answers`, following CNAME records in any order.
 fn addresses(packet: &DnsPacket<&[u8]>, mut answers: &[u8], name: &[u8]) -> Result<Answer, Error> {
     let records = (0..packet.answer_record_count())
         .map(|_| {
@@ -310,7 +310,7 @@ fn addresses(packet: &DnsPacket<&[u8]>, mut answers: &[u8], name: &[u8]) -> Resu
     let mut name = name;
     let mut ttl = u32::MAX;
     for _ in 0..=MAX_CNAMES {
-        let mut addrs = Vec::new();
+        let mut addr = None;
         let mut cname = None;
         for record in &records {
             if !same_name(packet.parse_name(record.name), packet.parse_name(name))
@@ -319,17 +319,17 @@ fn addresses(packet: &DnsPacket<&[u8]>, mut answers: &[u8], name: &[u8]) -> Resu
                 continue;
             }
             match record.data {
-                DnsRecordData::A(addr) => {
-                    addrs.push(addr);
+                DnsRecordData::A(a) => {
+                    addr.get_or_insert(a);
                     ttl = ttl.min(record.ttl);
                 }
                 DnsRecordData::Cname(target) => cname = Some((target, record.ttl)),
                 DnsRecordData::Other(..) => {}
             }
         }
-        if !addrs.is_empty() {
+        if let Some(addr) = addr {
             return Ok(Answer {
-                addrs,
+                addr,
                 ttl: Duration::from_secs(ttl.into()),
             });
         }
@@ -473,21 +473,21 @@ mod tests {
         record(owner, 5, ttl, target)
     }
 
-    fn answer(addrs: &[Ipv4Addr], ttl: u64) -> Answer {
+    fn answer(addr: Ipv4Addr, ttl: u64) -> Answer {
         Answer {
-            addrs: addrs.to_vec(),
+            addr,
             ttl: Duration::from_secs(ttl),
         }
     }
 
     #[compio::test]
-    async fn collects_every_a_record_with_the_smallest_ttl() {
+    async fn takes_the_first_a_record_with_the_smallest_ttl() {
         let fake = Fake::new(|query, server| {
             let answers = [a(&QNAME, 300, ADDR), a(&QNAME, 60, ADDR2)];
             vec![(reply(query, NOERROR, &answers), from(server))]
         });
         let result = fake.resolve(&[SERVER], "example.com").await.unwrap();
-        assert_eq!(result, answer(&[ADDR, ADDR2], 60));
+        assert_eq!(result, answer(ADDR, 60));
     }
 
     #[compio::test]
@@ -509,7 +509,7 @@ mod tests {
             vec![(reply(&query, NOERROR, &answers), from(server))]
         });
         let result = fake.resolve(&[SERVER], "www.Example.com.").await.unwrap();
-        assert_eq!(result, answer(&[ADDR, ADDR2], 120));
+        assert_eq!(result, answer(ADDR, 120));
     }
 
     #[compio::test]
@@ -549,7 +549,7 @@ mod tests {
             ]
         });
         let result = fake.resolve(&[SERVER], "example.com").await.unwrap();
-        assert_eq!(result, answer(&[ADDR], 60));
+        assert_eq!(result, answer(ADDR, 60));
         assert_eq!(fake.sent(), [SERVER]);
     }
 
@@ -572,7 +572,7 @@ mod tests {
             }
         });
         let result = fake.resolve(&[SERVER, OTHER], "example.com").await.unwrap();
-        assert_eq!(result, answer(&[ADDR], 60));
+        assert_eq!(result, answer(ADDR, 60));
         assert_eq!(fake.sent(), [SERVER, OTHER]);
     }
 
@@ -603,7 +603,7 @@ mod tests {
             vec![(msg, from(server))]
         });
         let result = fake.resolve(&[SERVER, OTHER], "example.com").await.unwrap();
-        assert_eq!(result, answer(&[ADDR], 60));
+        assert_eq!(result, answer(ADDR, 60));
         assert_eq!(fake.sent(), [SERVER, OTHER]);
 
         let fake = Fake::new(|query, server| vec![(reply(query, REFUSED, &[]), from(server))]);
@@ -625,7 +625,7 @@ mod tests {
             vec![(msg, from(server))]
         });
         let result = fake.resolve(&[SERVER], "example.com").await.unwrap();
-        assert_eq!(result, answer(&[ADDR], 60));
+        assert_eq!(result, answer(ADDR, 60));
     }
 
     #[compio::test]
@@ -640,7 +640,7 @@ mod tests {
             vec![(msg, from(server))]
         });
         let result = fake.resolve(&[SERVER, OTHER], "example.com").await.unwrap();
-        assert_eq!(result, answer(&[ADDR], 60));
+        assert_eq!(result, answer(ADDR, 60));
         assert_eq!(fake.sent(), [SERVER, OTHER]);
 
         let fake = Fake::new(|query, server| {
