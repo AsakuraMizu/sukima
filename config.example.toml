@@ -27,12 +27,9 @@ upstream = "https://api.anthropic.com"
 "relay.example.com" = "203.0.113.10"
 
 # Forwarded ports: TCP connections to `port` on sukima's address are relayed to `to`, a loopback
-# ip:port or the absolute path of a unix socket, such as "/run/sshd.sock". Any port works with a
-# dedicated address; with shared-ports it must lie inside that range. This keeps a management
-# channel such as SSH open whatever the host's routes, firewall or `tc` do, except that a loopback
-# target still depends on loopback networking, such as firewall rules on `lo`; a unix socket does
-# not. The host's firewall does not apply to these ports: anyone who reaches sukima's address
-# reaches the service.
+# ip:port or the absolute path of a unix socket. With shared-ports, `port` must lie inside that
+# range. The host's firewall does not apply to these ports: anyone who reaches sukima's address
+# reaches the service. See README for SSH.
 # [[forward]]
 # port = 22
-# to = "127.0.0.1:22"
+# to = "/run/sshd-sukima.sock"

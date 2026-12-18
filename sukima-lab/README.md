@@ -4,11 +4,24 @@ The lab runs plans. Each plan in [plans/](plans/) runs each selected case in eac
 
 [matrix.toml](plans/matrix.toml) crosses the general faults with every entry point. The other plans pair targeted cases with the scenarios they apply to, such as DNS failover or a client cut off in flight.
 
-By default, [run.sh](run.sh) runs the default scenarios in every shared-kernel plan. Pass plan files to run only those. For example, from the repository root after `cargo build`:
+Each run happens inside a disposable privileged Docker container with no external network. It builds isolated `host`, `gw` and `origin` network namespaces, starts sukima on the host, breaks the host's network, and sends streaming model-API requests both directly and through sukima. An `https://` upstream is served only over HTTPS, with a certificate from a CA the lab makes for the run. Inbound scenarios send requests from the origin to a local service on the host, directly and through a port sukima forwards.
+
+## Running
+
+[run.sh](run.sh) runs the prebuilt binaries, so run `cargo build` first. From the repository root:
 
 ```sh
 ./sukima-lab/run.sh sukima-lab/plans/dns.toml
 ```
+
+- `<plan>...`: run only these plan files. Without any, the lab runs every shared-kernel plan.
+- `--scenario <name>` (repeatable): select scenarios by name or [group](#scenarios) instead of each plan's `default = true` scenarios.
+- `--filter <substr>`: run only cases whose name contains `<substr>`.
+- `--vm`: run each host in a fresh [VM](#vm-hosts).
+- `-j <n>`: parallel runs (default: `16`, or `2` with `--vm`).
+- `--timeout <secs>`: timeout per request or agent session, overriding the scenario's.
+
+Per-run configs and logs, and `results.json`, are written to `target/sukima-lab/`.
 
 ## Scenarios
 
@@ -37,7 +50,7 @@ Three names are reserved for groups. `all` selects all non-comparison scenarios 
 - Set `upstream` on the scenario itself. The lab manages `address`, `shared-ports` and `forward`.
 - Set `config.listen = false` or `config.socket = false` to disable that endpoint. The lab assigns the Unix socket path, so `false` is the only allowed `socket` override.
 - Set `config.dns = false` to omit the server list so sukima discovers it at startup.
-- Set `config.experiment.transport` to `"netns"` or `"vrf"` without a target. The lab creates the namespace or VRF with its own interface, `cmp0` at `192.0.2.11`, before `prepare`, and fills in its name.
+- Set `config.experiment.transport` to compare [another transport](#comparison-transports).
 
 ### Placeholders
 
@@ -67,6 +80,21 @@ Each `[[cases]]` entry runs in a fresh topology. A case with neither `apply` nor
 ### Network addresses
 
 The host uses `eth0` at `192.0.2.2/24` with gateway `192.0.2.1`. Inbound probes reach the local service directly at `192.0.2.2:8080` or through sukima at `192.0.2.10:2222` (`192.0.2.2:50127` in shared mode).
+
+## Comparison transports
+
+Comparison scenarios replace parts of sukima's outbound channel with the host's own, to measure what the host's configuration does to each part. They use switches under `[experiment]` in sukima's config:
+
+| `transport` | Outbound TCP | DNS by default |
+| --- | --- | --- |
+| `"sukima"` (default) | Userspace stack | Userspace stack |
+| `"kernel"` | Host network stack | Userspace stack |
+| `{ netns = "<name or path>" }` | Network namespace | Same namespace |
+| `{ vrf = "<device>" }` | VRF master device | Same VRF |
+
+`resolver = "system"` uses the host's resolver with any transport. A namespace is a name under `/run/netns` or an absolute path; entering it requires `CAP_SYS_ADMIN`. With the default resolver, set `dns`, since the host's servers may be unreachable from the namespace or VRF. A namespace or VRF also used with `[[forward]]` needs a separate IP address, or XDP may divert its replies to sukima's stack.
+
+In a plan, set `config.experiment.transport` to `"netns"` or `"vrf"` alone. The lab creates the namespace or VRF before `prepare`, with its own interface `cmp0` at `192.0.2.11`, and names it in the generated config.
 
 ## Agent recovery
 

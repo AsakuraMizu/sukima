@@ -18,7 +18,7 @@ Key invariants to preserve:
 ## Code Quality & Build Quirks
 
 - Follow `.agents/skills/rust-code-quality/SKILL.md` for Rust structure, API design, safety, concurrency, and documentation.
-- Do not remove `sukima-ebpf/src/lib.rs` or the `sukima-ebpf` build-dependency in `sukima/Cargo.toml`: Cargo relies on them to track eBPF source changes for `sukima/build.rs`.
+- Keep `sukima-ebpf/src/lib.rs` (the classifier, tested on the host) and the `sukima-ebpf` build-dependency in `sukima/Cargo.toml`: the dependency reruns `sukima/build.rs` when the eBPF crate's library or its dependencies change, while `aya-build` tracks the eBPF sources themselves.
 
 ## Build & Verification
 

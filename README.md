@@ -20,11 +20,8 @@ local service ◀──(loopback TCP / Unix socket)── sukima forward ◀─�
     `sukima` verifies an `https://` upstream against public root certificates built into the binary, never the host's certificate store, so certificates from private or enterprise CAs are not accepted.
   - `CONNECT` and SOCKS5 (`socks5h://` semantics, DNS resolved by `sukima`) open TCP tunnels to the requested target.
   - Plain HTTP forward proxying is rejected with `400 Bad Request`.
-- **Forwarded ports (management channel)**: each `[[forward]]` entry listens on a TCP port of `sukima`'s address and relays every connection, byte for byte, to a local service on a loopback `ip:port` or a Unix socket.
-  Remote access such as SSH thus keeps working when the host's routes, firewall, or `tc` are broken.
-  A loopback TCP target still depends on the host's loopback networking (e.g. firewall rules on `lo`); a Unix socket target does not.
-  The host's firewall never sees these ports, so access control rests on the service itself (e.g. `sshd` authentication).
-  With a dedicated address any port can be forwarded; when sharing the host's address, the port must lie inside `shared-ports`.
+- **Forwarded ports (management channel)**: each `[[forward]]` entry listens on a TCP port of `sukima`'s address and relays every connection, byte for byte, to a local service such as `sshd`, so remote access keeps working when the host's routes, firewall, or `tc` are broken.
+  The host's firewall never sees these ports, so access control rests on the service itself. See [SSH through a forwarded port](#ssh-through-a-forwarded-port).
 - **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
 - **Reattachment**: `sukima` tracks the interface by name via netlink, and periodically compares its receive queues and MAC address with those it is bound to, since some drivers change them without a notification. Such a change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
 
@@ -62,64 +59,113 @@ address = "192.0.2.2/24"
 shared-ports = [50000, 50127]
 ```
 
-Reserve the entire inclusive range for both TCP and UDP before starting `sukima`. Add it to the host network namespace's `net.ipv4.ip_local_reserved_ports` alongside any existing reservations. This only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports. `sukima` never changes the sysctl. Allow room for concurrent connections and TCP `TIME_WAIT`: each reverse-proxied request opens a fresh upstream connection, and one that `sukima` closes first holds its port in `TIME_WAIT` for at least 10 seconds afterwards. Forwarded ports (`[[forward]]`) must lie inside the range, as only its ports reach `sukima`.
+Reserve the entire inclusive range for both TCP and UDP before starting `sukima`, in the host network namespace's `net.ipv4.ip_local_reserved_ports`. `sukima` never changes the sysctl. For example, in `/etc/sysctl.d/60-sukima.conf`:
+
+```ini
+net.ipv4.ip_local_reserved_ports = 50000-50127
+```
+
+The last file to set a sysctl wins, so add any existing reservations to the same value, separated by commas, then apply it with `sudo sysctl --system`.
+The reservation only excludes automatic allocation: check for existing users and keep other programs from explicitly binding these ports.
+Allow room for concurrent connections and TCP `TIME_WAIT`: each reverse-proxied request opens a fresh upstream connection, and one that `sukima` closes first holds its port in `TIME_WAIT` for at least 10 seconds afterwards. Forwarded ports (`[[forward]]`) must lie inside the range, as only its ports reach `sukima`.
 
 The host keeps ARP, ICMP and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. In either address mode, gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
 
 `sukima` does not reassemble IPv4 fragments. In shared mode XDP drops the first fragment of reserved traffic or an incomplete header that prevents classification. Other first fragments and all later fragments pass to the host. Later fragments can occupy the kernel's reassembly cache until they expire.
 
+## Deploying with systemd
+
+### Service and harness socket
+
+`sukima` makes its Unix socket accessible to everyone, so restrict access with its directory instead. Create a group for the harness users and install the binary:
+
+```sh
+cargo build --release
+sudo install -m 0755 target/release/sukima /usr/local/bin/sukima
+sudo groupadd --system sukima
+sudo usermod -aG sukima "$USER"
+```
+
+In `/etc/sukima/config.toml`, set `socket = "/run/sukima/sukima.sock"`, then add `/etc/systemd/system/sukima.service`:
+
+```ini
+[Unit]
+Description=sukima out-of-band channel
+
+[Service]
+ExecStart=/usr/local/bin/sukima /etc/sukima/config.toml
+Group=sukima
+RuntimeDirectory=sukima
+RuntimeDirectoryMode=0750
+Restart=always
+# Waits out a missing interface at boot within the default start rate limit.
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+systemd creates `/run/sukima` owned by `root:sukima` before each start, so only root and members of `sukima` can reach the socket. Group membership applies to new login sessions. Every local user can reach the loopback `listen` endpoint, so omit `listen` to keep the harness to the group.
+
+### SSH through a forwarded port
+
+A forwarded port that targets a loopback `ip:port` still depends on the host's loopback networking, such as firewall rules on `lo`. A Unix socket target does not. With systemd socket activation, `sshd` serves each connection on its own Unix socket, alongside the regular `sshd`.
+
+`/etc/systemd/system/sshd-sukima.socket`:
+
+```ini
+[Unit]
+Description=SSH for sukima's forwarded port
+
+[Socket]
+ListenStream=/run/sshd-sukima.sock
+SocketMode=0600
+Accept=yes
+
+[Install]
+WantedBy=sockets.target
+```
+
+`/etc/systemd/system/sshd-sukima@.service`:
+
+```ini
+[Unit]
+Description=SSH connection through sukima
+
+[Service]
+ExecStart=-/usr/sbin/sshd -i
+StandardInput=socket
+RuntimeDirectory=sshd
+RuntimeDirectoryPreserve=yes
+```
+
+Forward a port to the socket in `sukima`'s config. With a shared address, choose a port inside `shared-ports`.
+
+```toml
+[[forward]]
+port = 22
+to = "/run/sshd-sukima.sock"
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now sshd-sukima.socket sukima.service
+```
+
+`sshd` sees these connections as local, so source-based limits such as `fail2ban` do not apply to them; only `sukima`'s log records the remote peer.
+
 ## Testing
 
 Run `cargo test` for the userspace tests and `cargo test -p sukima-ebpf --lib` for the packet classifier. Neither requires a network attachment.
 
-`sukima-lab` runs perturbation cases inside a disposable privileged Docker container with no external network (`--network none`). By default, each run builds isolated `host` / `gw` / `origin` network namespaces, starts `sukima`, breaks the host's network, and sends streaming model-API requests (backed by `aimock`) both directly and through `sukima`.
-In scenarios with an `https://` upstream, such as `reverse-https-tcp`, the origin serves the mock only over HTTPS, with a certificate from a CA the lab makes for the run.
-Inbound scenarios, such as `forward-tcp`, test the management channel the other way round: the `origin` node sends concurrent requests to a local service on the host, both through a port `sukima` forwards and directly to the host's address.
-`forward-shared` does the same on a shared address, where `sukima`'s forwarded port lies inside `shared-ports` and the local service's own port stays with the host.
-
-Build first, then run the lab (requires Docker):
+`sukima-lab` breaks the host's network in disposable, offline topologies and checks that model-API requests and forwarded ports still work through `sukima` while direct access fails. It requires Docker:
 
 ```sh
 cargo build
 ./sukima-lab/run.sh
 ```
 
-See the [lab configuration reference](sukima-lab/README.md) for plans, scenario and case fields, and results.
-
-Useful flags:
-
-- `<plan>...`: run only these plan files from [`sukima-lab/plans/`](sukima-lab/plans/).
-- `--scenario <name>` (repeatable): select scenarios by name instead of each plan's defaults (in [`matrix.toml`](sukima-lab/plans/matrix.toml): `reverse-tcp`, `reverse-https-tcp`, `connect-unix`, `shared-unix`, `forward-tcp`). Use `--scenario all` for all non-comparison scenarios, `--scenario comparison` for comparisons, or `--scenario agent` for [agent recovery](sukima-lab/README.md#agent-recovery).
-- `--filter <substr>`: run only cases whose name contains `<substr>`.
-- `--vm`: run each host in a fresh VM to test global kernel settings and NIC drivers.
-- `-j <n>`: parallel runs (default: `16`, or `2` with `--vm`).
-- `--timeout <secs>`: per-probe timeout (default: `3` unless the scenario specifies a timeout).
-
-Per-run configs, logs, and `results.json` are written to `target/sukima-lab/`.
-
-### Comparison transports
-
-To compare outbound connections, set `transport` under `[experiment]` in `sukima`'s configuration file.
-
-| `transport` | Outbound TCP | DNS by default |
-| --- | --- | --- |
-| `"sukima"` (default) | Userspace stack | Userspace stack |
-| `"kernel"` | Host network stack | Userspace stack |
-| `{ netns = "<name or path>" }` | Network namespace | Same namespace |
-| `{ vrf = "<device>" }` | VRF master device | Same VRF |
-
-Set `resolver = "system"` to use the host's resolver with any transport.
-
-This example sends outbound TCP and DNS queries through an existing network namespace named `lab`.
-
-```toml
-[experiment]
-transport = { netns = "lab" }
-```
-
-- `netns` accepts a name under `/run/netns` or an absolute path. Entering the namespace requires `CAP_SYS_ADMIN`.
-- With the default resolver, set `dns` at the top level. Otherwise `sukima` reads the host's `resolv.conf` at startup and may pick servers unreachable from the namespace or VRF.
-- If you also use `[[forward]]`, give the namespace or VRF a separate IP address. Otherwise XDP may divert replies to `sukima`'s userspace stack before they reach the kernel.
+See the [lab reference](sukima-lab/README.md) for options, plans, comparison transports, and results.
 
 ## Workspace layout
 
