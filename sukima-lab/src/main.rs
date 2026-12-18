@@ -11,7 +11,7 @@ mod vm;
 
 use std::{
     fmt, fs, io,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -46,7 +46,7 @@ struct Args {
     filter: Option<String>,
     /// Runs at once (16 for netns, 2 for VM).
     #[arg(short, long)]
-    jobs: Option<usize>,
+    jobs: Option<NonZeroUsize>,
     /// Timeout per request or agent session in seconds (at least 1).
     #[arg(long = "timeout")]
     timeout_secs: Option<NonZeroU64>,
@@ -164,7 +164,7 @@ fn main() -> anyhow::Result<ExitCode> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let jobs = jobs.unwrap_or(if vm { 2 } else { 16 }).max(1);
+    let jobs = jobs.map_or(if vm { 2 } else { 16 }, NonZeroUsize::get);
     for line in &summary {
         println!("{line}");
     }
@@ -330,7 +330,7 @@ impl Table {
 
     fn header(&self) {
         println!(
-            "{:pw$}  {}{:cw$}  {}direct  channel  in-flight  verdict",
+            "{:pw$}  {}{:cw$}  {}direct  sukima   in-flight  verdict",
             "",
             cell(self.plan_width, "plan"),
             "case",

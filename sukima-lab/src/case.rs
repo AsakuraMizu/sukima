@@ -370,7 +370,8 @@ impl Case {
             Topology::build(prefix, dir.clone(), &fixtures, scenario, env.vm, timeout)?;
         topology.start_sukima(&env.sukima)?;
         let cacert = topology
-            .ca()
+            .ca
+            .as_deref()
             .map(|ca| format!(" --cacert {}", shell_path(ca)))
             .unwrap_or_default();
         let command = format!(
@@ -428,7 +429,7 @@ impl Case {
                 topology.host.run(script).context("apply on host")?;
             }
             if let Some(script) = &self.gw {
-                topology.run_gw(script).context("apply on gateway")?;
+                topology.gw.run(script).context("apply on gateway")?;
             }
             Ok(())
         };

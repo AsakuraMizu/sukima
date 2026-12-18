@@ -1,26 +1,26 @@
 # Wait past the DNS retry budget so curl cannot time out before a fallback.
 [[scenarios]]
-name = "netns-dns-unix"
+name = "sukima-dns-netns-unix"
 default = true
 timeout_secs = 13
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 config = { listen = false, experiment = { transport = "netns", resolver = "sukima" } }
 
 [[scenarios]]
-name = "netns-system-unix"
+name = "system-dns-netns-unix"
 default = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 config = { listen = false, experiment = { transport = "netns", resolver = "system" } }
 
 [[scenarios]]
-name = "vrf-dns-unix"
+name = "sukima-dns-vrf-unix"
 default = true
 timeout_secs = 13
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 config = { listen = false, experiment = { transport = "vrf", resolver = "sukima" } }
 
 [[scenarios]]
-name = "vrf-system-unix"
+name = "system-dns-vrf-unix"
 default = true
 probe = "--unix-socket {socket} http://localhost/v1/messages"
 config = { listen = false, experiment = { transport = "vrf", resolver = "system" } }
@@ -33,7 +33,7 @@ name = "baseline"
 [[cases]]
 name = "comparison-dns-unreachable"
 direct_reachable = true
-known = { reason = "the gateway rejects independent DNS queries", scenarios = ["netns-dns-unix", "vrf-dns-unix"] }
+known = { reason = "the gateway rejects independent DNS queries", scenarios = ["sukima-dns-netns-unix", "sukima-dns-vrf-unix"] }
 gw = '''
 nft 'add table inet dns; add chain inet dns input { type filter hook input priority 0; }
      add rule inet dns input ip saddr 192.0.2.11 udp dport 53 reject'

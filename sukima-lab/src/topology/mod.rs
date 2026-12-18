@@ -108,7 +108,7 @@ pub struct Topology {
     pub config: RunConfig,
     /// The certificate of the CA that issued the origin's, for an https
     /// origin.
-    ca: Option<PathBuf>,
+    pub ca: Option<PathBuf>,
     /// Killed before the namespaces are deleted, so none keeps a namespace
     /// alive.
     children: Vec<Child>,
@@ -116,7 +116,7 @@ pub struct Topology {
     pub host: Node,
     // Keep the optional namespace alive for the entire run.
     _netns: Option<Node>,
-    gw: Node,
+    pub gw: Node,
     pub origin: Node,
 }
 
@@ -294,10 +294,10 @@ impl Topology {
         if t.config.upstream.tls {
             t.serve_https()?;
         }
-        let ca = t
-            .ca()
-            .map(|path| format!(" --cacert {}", shell_path(path)))
-            .unwrap_or_default();
+        let ca =
+            t.ca.as_deref()
+                .map(|path| format!(" --cacert {}", shell_path(path)))
+                .unwrap_or_default();
         let health = format!(
             "curl -sSf -o /dev/null -m 1{ca} {}/health",
             shell_quote(&t.config.upstream.url)
@@ -319,12 +319,6 @@ impl Topology {
             t.serve_locally(fixtures)?;
         }
         Ok(topology)
-    }
-
-    /// Returns the certificate of the CA that issued the origin's, for an
-    /// https origin.
-    pub fn ca(&self) -> Option<&Path> {
-        self.ca.as_deref()
     }
 
     /// Serves the origin's mock through a TLS terminator.
@@ -490,11 +484,6 @@ impl Topology {
         }
         fs::rename(self.dir.join(SUKIMA_LOG), self.dir.join("preflight.log"))?;
         Ok(())
-    }
-
-    /// Runs a shell script in the gateway, failing on a non-zero exit.
-    pub fn run_gw(&self, script: &str) -> anyhow::Result<()> {
-        self.gw.run(script)
     }
 }
 

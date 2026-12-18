@@ -92,7 +92,7 @@ On failure or Ctrl-C, the guest is discarded. Check `console.log` for boot messa
 
 ## Results
 
-`plan` shows the plan of each run when several run. `direct` and `channel` show whether a new request or agent session completed directly and through sukima, respectively. For `in_flight` scenarios, `in-flight` shows whether the original reply reached `message_stop`.
+`plan` shows the plan of each run when several run. `direct` and `sukima` show whether a new request or agent session completed directly and through sukima, respectively. For `in_flight` scenarios, `in-flight` shows whether the original reply reached `message_stop`. The channel is the path through sukima.
 
 | Verdict | Meaning | Expected |
 | --- | --- | --- |
