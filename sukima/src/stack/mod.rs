@@ -41,7 +41,10 @@ pub use self::{
     tcp::{TcpListener, TcpStream},
     udp::UdpSocket,
 };
-use crate::{config::Config, xsk::Detached};
+use crate::{
+    config::{Config, XdpMode},
+    xsk::Detached,
+};
 
 /// How often the stack retries missing attachments or socket bindings.
 const ATTACH_RETRY: Duration = Duration::from_millis(200);
@@ -88,6 +91,7 @@ impl Stack {
             iface,
             interface: config.interface.clone(),
             address: config.address.address(),
+            xdp_mode: config.xdp_mode,
             gateway: config.gateway,
             link,
             attach_error: None,
@@ -113,6 +117,7 @@ impl Stack {
     pub fn detached(ports: RangeInclusive<u16>) -> Self {
         let config = Config {
             interface: "sukima-test".into(),
+            xdp_mode: Default::default(),
             address: smoltcp::wire::Ipv4Cidr::new(loopback::ADDRESS, 24),
             shared_ports: Some(ports),
             gateway: Ipv4Addr::new(192, 0, 2, 1),
@@ -329,6 +334,7 @@ struct State {
     next_tcp_port: u16,
     /// The same reservation governs local sockets and every XDP attachment.
     shared_ports: Option<RangeInclusive<u16>>,
+    xdp_mode: XdpMode,
     /// Start of smoltcp's time, on the monotonic clock so that steps of the
     /// wall clock do not move its timers.
     epoch: std_time::Instant,

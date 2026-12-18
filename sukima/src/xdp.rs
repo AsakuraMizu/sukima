@@ -7,8 +7,10 @@ use anyhow::Context as _;
 use aya::{
     Ebpf, EbpfLoader,
     maps::{MapData, RingBuf, XskMap},
-    programs::{Xdp, XdpMode},
+    programs::Xdp,
 };
+
+use crate::config::XdpMode;
 
 /// The attached program. Dropping it (including on process exit) detaches it
 /// from the interface, so no frames are redirected to sockets that no longer
@@ -16,10 +18,11 @@ use aya::{
 pub struct Program(Ebpf);
 
 impl Program {
-    /// Attaches in generic mode, which works on every driver and still runs
-    /// before tc and netfilter.
+    /// Attaches in `mode`, failing rather than falling back to another. Both
+    /// modes run before tc and netfilter.
     pub fn attach(
         ifindex: u32,
+        mode: XdpMode,
         address: Ipv4Addr,
         shared_ports: Option<&RangeInclusive<u16>>,
     ) -> anyhow::Result<Self> {
@@ -38,9 +41,17 @@ impl Program {
             .context("program sukima")?
             .try_into()?;
         program.load().context("verify XDP program")?;
+        let (flags, requirements) = match mode {
+            XdpMode::Generic => (aya::programs::XdpMode::Skb, ""),
+            XdpMode::Native => (
+                aya::programs::XdpMode::Driver,
+                " in native mode (requires driver support, an MTU that fits one receive buffer \
+                 and no other XDP program on the interface)",
+            ),
+        };
         program
-            .attach(ifindex, XdpMode::Skb)
-            .with_context(|| format!("attach XDP program to interface {ifindex}"))?;
+            .attach(ifindex, flags)
+            .with_context(|| format!("attach XDP program to interface {ifindex}{requirements}"))?;
         Ok(Self(ebpf))
     }
 

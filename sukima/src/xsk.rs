@@ -30,6 +30,8 @@ const MTU: usize = 1280 + 14;
 /// Bind flag letting a packet larger than a frame arrive spread over several
 /// (Linux 6.6). Generic XDP sees packets after GRO, and veth passes on GSO
 /// packets whole, so packets of up to 64 KiB arrive regardless of the MSS.
+/// Native XDP sees each packet before GRO, in the single buffer the program
+/// is limited to, so the flag changes nothing there.
 ///
 /// Values from `include/uapi/linux/if_xdp.h`; see "Multi-Buffer Support" in
 /// <https://docs.kernel.org/networking/af_xdp.html>.

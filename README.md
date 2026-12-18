@@ -22,7 +22,7 @@ local service ◀──(loopback TCP / Unix socket)── sukima forward ◀─�
   - Plain HTTP forward proxying is rejected with `400 Bad Request`.
 - **Forwarded ports (management channel)**: each `[[forward]]` entry listens on a TCP port of `sukima`'s address and relays every connection, byte for byte, to a local service such as `sshd`, so remote access keeps working when the host's routes, firewall, or `tc` are broken.
   The host's firewall never sees these ports, so access control rests on the service itself. See [SSH through a forwarded port](#ssh-through-a-forwarded-port).
-- **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by a generic-mode XDP program (`aya`). `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
+- **Userspace stack & data plane**: `smoltcp` (IPv4) runs over copy-mode AF_XDP sockets (`xdpilone`) fed by an XDP program (`aya`) in generic mode, or optionally in native mode. `sukima` performs its own ARP, DNS, and TCP, bypassing kernel routing, neighbor tables, netfilter, `tc`, and `/etc/resolv.conf`.
 - **Reattachment**: `sukima` tracks the interface by name via netlink, and periodically compares its receive queues and MAC address with those it is bound to, since some drivers change them without a notification. Such a change rebuilds the AF_XDP sockets while keeping XDP attached. Replacing the interface rebuilds both, preserving the userspace stack.
 
 See [docs/design.md](docs/design.md) for system invariants, trade-offs, and known residual dependencies.
@@ -72,6 +72,15 @@ Allow room for concurrent connections and TCP `TIME_WAIT`: each reverse-proxied 
 The host keeps ARP, ICMP and traffic outside the range. `sukima` independently learns and answers ARP with the same MAC, so both stacks may answer a request. In either address mode, gateway probes run at startup, on rebind and while there is traffic, not during idle periods.
 
 `sukima` does not reassemble IPv4 fragments. In shared mode XDP drops the first fragment of reserved traffic or an incomplete header that prevents classification. Other first fragments and all later fragments pass to the host. Later fragments can occupy the kernel's reassembly cache until they expire.
+
+### Native XDP
+
+By default the XDP program runs in generic mode, which works with any driver but turns GRO off on the interface, both the driver's hardware GRO and LRO and the kernel's own, so the host's own traffic is no longer merged, and the kernel copies nonlinear packets into one buffer for the program. With `xdp-mode = "native"` it runs in the driver before the kernel builds packets, and the host keeps software GRO. `sukima` refuses to start if the driver cannot attach it, and never falls back to generic mode. The driver then constrains the interface while `sukima` runs:
+
+- Drivers without native XDP, such as `e1000e`, refuse it outright. The MTU must fit one receive buffer: about 3.5 KB on `virtio_net` (at most 3506 bytes in the tested guest with 4 KiB pages), about 3 KB on `igb`.
+- `virtio_net` turns the hypervisor's receive offloads (hardware GRO and checksumming) off, refuses channel changes and attempts to turn `rx-gro-hw` off, and drops received frames that exceed one buffer if the MTU is raised later, the host's included.
+- If `virtio_net` has a spare queue pair per vCPU, attaching adds queue pairs for XDP transmission. Unbinding the driver from such a device then never completes (seen on Linux 7.0). With as many queues as vCPUs, the usual VM setup, no queues are added.
+- `igb` resets the device on attach and detach, so the link drops briefly, and refuses MTUs larger than its receive buffers.
 
 ## Deploying with systemd
 

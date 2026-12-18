@@ -24,6 +24,8 @@ const HOST_RESOLV_CONFS: [&str; 2] = ["/run/systemd/resolve/resolv.conf", "/etc/
 pub struct Config {
     /// Interface the XDP program attaches to.
     pub interface: String,
+    /// Where the XDP program runs.
+    pub xdp_mode: XdpMode,
     /// sukima's address and prefix on that interface.
     pub address: Ipv4Cidr,
     /// TCP and UDP ports reserved for sukima when sharing the host's address.
@@ -93,6 +95,7 @@ impl Config {
         };
         Ok(Self {
             interface: file.interface,
+            xdp_mode: file.xdp_mode,
             address,
             shared_ports,
             gateway: file.gateway,
@@ -112,11 +115,29 @@ impl Config {
     }
 }
 
+/// Where the XDP program runs. Either way, AF_XDP sockets copy frames, and the
+/// mode is never changed to make attaching succeed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum XdpMode {
+    /// In the kernel's receive path after the driver: works on every driver,
+    /// but turns GRO off on the interface, the driver's hardware GRO and LRO
+    /// and the kernel's own, and copies nonlinear packets into one buffer.
+    #[default]
+    Generic,
+    /// In the driver, before the kernel builds packets, which leaves GRO to
+    /// the host's traffic. Drivers may restrict the interface while it is
+    /// attached; see `docs/design.md`.
+    Native,
+}
+
 /// The file as written, before validation.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct File {
     interface: String,
+    #[serde(default)]
+    xdp_mode: XdpMode,
     address: String,
     // TOML can silently truncate a sequence when decoding a fixed-size array.
     shared_ports: Option<Vec<u16>>,

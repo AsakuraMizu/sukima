@@ -1,5 +1,10 @@
 # Interface the XDP program attaches to.
 interface = "eth0"
+# Where the XDP program runs: "generic" (the default) works with any driver but turns GRO off on the
+# interface, hardware and software, for the host's traffic too; "native" runs in the driver and
+# leaves the host its software GRO, but needs driver support and an MTU that fits one receive buffer
+# (see README). sukima refuses to start rather than fall back to the other mode.
+# xdp-mode = "native"
 # A dedicated IPv4 address distinct from the host's, with the subnet's prefix length.
 address = "192.0.2.10/24"
 # To share the host's address instead, set address to the host's IPv4/prefix and enable the

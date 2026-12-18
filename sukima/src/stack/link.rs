@@ -25,7 +25,7 @@ use super::{
     arp::{Arp, Probe},
 };
 use crate::{
-    config::Config,
+    config::{Config, XdpMode},
     xdp,
     xsk::{self, Device},
 };
@@ -44,14 +44,17 @@ pub(super) struct Link {
 }
 
 impl Link {
-    /// Installs the classifier before opening any sockets.
+    /// Installs the classifier before opening any sockets: attaching in native
+    /// mode can change the number of receive queues (virtio_net adds queues
+    /// for XDP transmission), so they are counted only afterwards.
     fn attach(
         ifindex: u32,
+        mode: XdpMode,
         address: Ipv4Addr,
         shared_ports: Option<&RangeInclusive<u16>>,
         gateway: Ipv4Addr,
     ) -> anyhow::Result<Self> {
-        let mut program = xdp::Program::attach(ifindex, address, shared_ports)?;
+        let mut program = xdp::Program::attach(ifindex, mode, address, shared_ports)?;
         let arp = match shared_ports {
             Some(_) => Some(Arp {
                 frames: program.take_arp()?,
@@ -110,6 +113,7 @@ impl Stack {
         let address = config.address.address();
         let mut link = Link::attach(
             ifindex,
+            config.xdp_mode,
             address,
             config.shared_ports.as_ref(),
             config.gateway,
@@ -158,6 +162,7 @@ impl State {
             Some(link) => link,
             None => self.link.insert(Link::attach(
                 ifindex,
+                self.xdp_mode,
                 self.address,
                 self.shared_ports.as_ref(),
                 self.gateway,
