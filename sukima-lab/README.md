@@ -109,7 +109,7 @@ The lab checks the conversation in aimock's journal and independently verifies c
 
 ## VM hosts
 
-Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). It checks a baseline, changes `net.core.netdev_max_backlog` and cycles the virtio NIC. After the link cycle removes the default route, only the request through sukima should complete.
+Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). Its scenarios run sukima in generic and native XDP mode on virtio, in native mode on igb, and with `--scenario all` in generic mode on e1000e, whose `prepare` checks that native mode refuses to start there. Its cases change kernel-wide state (receive budgets, the wall clock), rebind the NIC driver, change channels, MTU and offloads, break routing and the firewall together, or make every hook on the device drop.
 
 - With no plan files, `--vm` selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
 - Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway scripts still share the Docker host's kernel.**

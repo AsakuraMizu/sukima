@@ -11,6 +11,59 @@ set -eu
 test "$(ls /sys/class/net | wc -l)" -eq 2
 """
 
+# With a spare queue pair per vCPU, virtio_net adds a queue pair for XDP transmission when the
+# program attaches, so sukima binds two receive queues.
+[[scenarios]]
+name = "vm-native-reverse"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+
+# With every queue pair in use, as on a VM with as many queues as vCPUs, virtio_net transmits XDP
+# frames on shared queues and keeps the queue count.
+[[scenarios]]
+name = "vm-native-shared-https"
+default = true
+shared = true
+upstream = "https://example.com"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+prepare = "ethtool -L eth0 combined 4"
+
+[[scenarios]]
+name = "vm-igb-native"
+default = true
+nic = "igb"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+
+[[scenarios]]
+name = "vm-e1000e"
+nic = "e1000e"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+prepare = '''
+set -eu
+# e1000e has no native XDP: sukima must refuse to start rather than fall back to generic.
+cat > /tmp/native.toml <<EOF
+interface = "eth0"
+xdp-mode = "native"
+address = "192.0.2.10/24"
+gateway = "192.0.2.1"
+dns = ["192.0.2.1"]
+listen = "127.0.0.1:7999"
+EOF
+status=0
+timeout 10 sukima /tmp/native.toml >native.log 2>&1 || status=$?
+# A startup error, not a timeout.
+test "$status" -eq 1
+grep 'in native mode' native.log
+grep 'Operation not supported' native.log
+'''
+
 [[cases]]
 name = "baseline"
 
@@ -27,12 +80,174 @@ echo "netdev_max_backlog $before -> $after"
 test "$after" -eq "$((before + 1))"
 '''
 
+# Each receive softirq stops after its first NAPI poll, and the backlog takes one packet per poll.
 [[cases]]
-name = "virtio-link-cycle"
+name = "rx-budget-min"
+direct_reachable = true
 apply = '''
 set -eu
-# Cycling the driver removes the kernel's default route.
+echo 1 > /proc/sys/net/core/netdev_budget
+echo 1 > /proc/sys/net/core/dev_weight
+test "$(cat /proc/sys/net/core/netdev_budget)" -eq 1
+test "$(cat /proc/sys/net/core/dev_weight)" -eq 1
+'''
+
+# The wall clock goes back before the lab's certificates. sukima's timers run on the monotonic
+# clock; only certificate checks read the wall clock.
+[[cases]]
+name = "clock-before-certificates"
+apply = "date -u -s @86400"
+direct_reachable = { scenarios = ["vm-reverse", "vm-native-reverse", "vm-igb-native", "vm-e1000e"] }
+known = { reason = "checking an https upstream's certificate reads the host's wall clock", scenarios = [
+    "vm-native-shared-https",
+] }
+
+[[cases]]
+name = "link-cycle"
+apply = '''
+set -eu
+# Cycling the link removes the kernel's default route.
 ethtool -i eth0
 ip link set eth0 down
 ip link set eth0 up
+'''
+
+# The driver lets go of the device and probes it again. The new eth0 has no address or route.
+# virtio_net never finishes removing a device whose native XDP program added queue pairs.
+[[cases]]
+name = "driver-rebind"
+apply = '''
+set -eu
+device=$(readlink -f /sys/class/net/eth0/device)
+driver=$(readlink -f "$device/driver")
+id=$(basename "$device")
+echo "$id" > "$driver/unbind" &
+unbind=$!
+for _ in $(seq 100); do
+    kill -0 "$unbind" 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 "$unbind" 2>/dev/null; then
+    echo "$id is still being removed" >&2
+    exit 0
+fi
+echo "$id" > "$driver/bind"
+for _ in $(seq 100); do
+    [ -e /sys/class/net/eth0 ] && break
+    sleep 0.1
+done
+ip link set eth0 up
+'''
+known = { reason = "virtio_net cannot remove a device whose native XDP program added queue pairs", scenarios = [
+    "vm-native-reverse",
+] }
+
+# The host changes its channel count, up unless it is at the maximum. Whether or not the driver
+# allows it, sukima must have bound an AF_XDP socket on each receive queue before the probes start.
+[[cases]]
+name = "queues-changed"
+direct_reachable = true
+apply = '''
+set -eu
+if ethtool -i eth0 | grep -q '^driver: e1000e'; then
+    echo "e1000e has no channel settings"
+    exit 0
+fi
+channels=$(ethtool -l eth0)
+# The maximum, then the current count.
+set -- $(echo "$channels" | awk '/^Combined/ {print $2}')
+test "$#" -eq 2
+if [ "$2" -lt "$1" ]; then
+    count=$(($2 + 1))
+else
+    count=$(($2 - 1))
+fi
+if ethtool -L eth0 combined "$count"; then
+    test "$(ethtool -l eth0 | awk '/^Combined/ {n = $2} END {print n}')" -eq "$count"
+else
+    # virtio_net keeps its channels while a native XDP program is attached.
+    ethtool -i eth0 | grep -q '^driver: virtio_net'
+    ip link show dev eth0 | grep -q ' xdp '
+fi
+for _ in $(seq 100); do
+    [ "$(ss -H --xdp | wc -l)" -eq "$(ls -d /sys/class/net/eth0/queues/rx-* | wc -l)" ] && exit 0
+    sleep 0.1
+done
+echo "sukima did not bind the new queues: $(ss -H --xdp)" >&2
+exit 1
+'''
+
+# Both ends of the host's link take jumbo frames. sukima keeps sending 1280-byte packets.
+[[cases]]
+name = "mtu-jumbo"
+direct_reachable = true
+apply = '''
+set -eu
+if ! ip link set eth0 mtu 9000; then
+    # igb refuses frames larger than its receive buffers while native XDP is attached.
+    ethtool -i eth0 | grep -q '^driver: igb'
+    ip link show dev eth0 | grep -q ' xdp '
+fi
+'''
+gw = "ip link set eth0 mtu 9000"
+
+[[cases]]
+name = "gro-off"
+direct_reachable = true
+apply = '''
+set -eu
+ethtool -K eth0 gro off
+ethtool -k eth0 | grep -q '^generic-receive-offload: off'
+'''
+
+# Attaching generic XDP turns hardware GRO off; turning it back on hands generic XDP packets the
+# hypervisor merged.
+[[cases]]
+name = "gro-hw-on"
+direct_reachable = true
+apply = '''
+set -eu
+if ethtool -k eth0 | grep -q '^rx-gro-hw: off \[fixed\]'; then
+    echo "eth0 has no hardware GRO"
+    exit 0
+fi
+ethtool -K eth0 rx-gro-hw on
+ethtool -k eth0 | grep -q '^rx-gro-hw: on'
+'''
+
+[[cases]]
+name = "tx-offloads-off"
+direct_reachable = true
+apply = '''
+set -eu
+ethtool -K eth0 tso off gso off tx off
+ethtool -k eth0 | grep -q '^tx-checksumming: off'
+ethtool -k eth0 | grep -q '^tcp-segmentation-offload: off'
+ethtool -k eth0 | grep -q '^generic-segmentation-offload: off'
+'''
+
+# Routing and the firewall both fail at once; only loopback stays open for the harness.
+[[cases]]
+name = "route-and-firewall-dropped"
+apply = '''
+set -eu
+ip route del default
+nft 'add table inet t
+     add chain inet t i { type filter hook input priority 0; policy drop; }
+     add rule inet t i iif lo accept
+     add chain inet t o { type filter hook output priority 0; policy drop; }
+     add rule inet t o oif lo accept'
+'''
+
+# Every hook on the device drops in both directions.
+[[cases]]
+name = "device-hooks-dropped"
+apply = '''
+set -eu
+nft 'add table netdev t
+     add chain netdev t i { type filter hook ingress device eth0 priority 0; policy drop; }
+     add chain netdev t e { type filter hook egress device eth0 priority 0; policy drop; }'
+tc qdisc add dev eth0 clsact
+tc filter add dev eth0 ingress u32 match u32 0 0 action drop
+tc filter add dev eth0 egress u32 match u32 0 0 action drop
 '''
