@@ -40,7 +40,7 @@ use self::config::Isolation;
 pub use self::config::RunConfig;
 use crate::{
     case::{BODY_SIZE, Scenario, shell_path, shell_quote},
-    vm::Guest,
+    vm::{Guest, Nic},
 };
 
 /// The certificate of the CA that issued the origin's, in the case directory.
@@ -56,7 +56,8 @@ const TLS_TERMINATOR: &str = "tls-terminator.js";
 const SHARED_PORTS: (u16, u16) = (50000, 50127);
 /// Receive and transmit queues each end of the host's link can have. The host
 /// starts with one; the gateway spreads the flows it sends over all of its
-/// own, which reach the host's queues once a case turns them on.
+/// own, which reach the host's queues once a case turns them on. Guest NICs
+/// other than virtio take one queue from the TAP.
 const HOST_QUEUES: u8 = 4;
 /// The host's own address.
 pub const HOST_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -147,11 +148,19 @@ impl Topology {
             _ => None,
         };
         let gw = Node::create(format!("{prefix}-gw"))?;
+        let nic = scenario.nic.unwrap_or_default();
         let host = if vm {
-            gw.run("ip tuntap add name eth0 mode tap multi_queue")?;
+            let queues = match nic {
+                Nic::Virtio => HOST_QUEUES,
+                Nic::Igb | Nic::E1000e => 1,
+            };
+            // QEMU opens a single-queue TAP without IFF_MULTI_QUEUE, which an
+            // existing multiqueue TAP rejects.
+            let mode = if queues > 1 { " multi_queue" } else { "" };
+            gw.run(&format!("ip tuntap add name eth0 mode tap{mode}"))?;
             Node {
                 ns: format!("{prefix}-guest"),
-                guest: Some(Guest::boot(&dir, &gw.ns, HOST_QUEUES, probe_timeout)?),
+                guest: Some(Guest::boot(&dir, &gw.ns, nic, queues, probe_timeout)?),
                 sukima_pid: None,
             }
         } else {
@@ -183,10 +192,15 @@ impl Topology {
             1,
         )?;
 
-        let queues = if vm { "combined 1" } else { "rx 1 tx 1" };
+        // igb starts with one queue per vCPU, and e1000e has no channels.
+        let channels = match (vm, nic) {
+            (false, _) => " && ethtool -L eth0 rx 1 tx 1",
+            (true, Nic::Virtio) => " && ethtool -L eth0 combined 1",
+            (true, Nic::Igb | Nic::E1000e) => "",
+        };
         t.host.run(&format!(
-            "ip link set lo up && ip link set eth0 up && ethtool -L eth0 {queues} && ip addr add \
-             {HOST_IP}/24 dev eth0 && ip route add default via 192.0.2.1"
+            "ip link set lo up && ip link set eth0 up{channels} && ip addr add {HOST_IP}/24 dev \
+             eth0 && ip route add default via 192.0.2.1"
         ))?;
         if scenario.shared {
             // Reserve before even the readiness check can allocate a port.

@@ -16,8 +16,22 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
+use serde::Deserialize;
 
 use crate::case::shell_path;
+
+/// The guest's NIC model, emulated by QEMU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Nic {
+    /// virtio-net with one queue pair per TAP queue.
+    #[default]
+    Virtio,
+    /// Intel 82576, driven by igb: native XDP, adjustable channels.
+    Igb,
+    /// Intel 82574L, driven by e1000e: no native XDP, no channel settings.
+    E1000e,
+}
 
 pub struct Guest {
     control: PathBuf,
@@ -32,6 +46,7 @@ impl Guest {
     pub fn boot(
         dir: &Path,
         namespace: &str,
+        nic: Nic,
         queues: u8,
         probe_timeout: Duration,
     ) -> anyhow::Result<Self> {
@@ -80,7 +95,14 @@ impl Guest {
                 "-netdev",
                 &format!("tap,id=link,ifname=eth0,queues={queues},script=no,downscript=no"),
             ])
-            .args(["-device", "virtio-net-pci,netdev=link,mq=on,romfile="])
+            .args([
+                "-device",
+                match nic {
+                    Nic::Virtio => "virtio-net-pci,netdev=link,mq=on,romfile=",
+                    Nic::Igb => "igb,netdev=link,romfile=",
+                    Nic::E1000e => "e1000e,netdev=link,romfile=",
+                },
+            ])
             .args([
                 "-fsdev",
                 &format!("local,id=run,path={share},security_model=none"),

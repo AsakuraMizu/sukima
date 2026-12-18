@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent::Agent,
     topology::{HOST_IP, LOCAL_SERVICE, Node, RunConfig, Topology},
+    vm::Nic,
 };
 
 /// The origin when a scenario names none.
@@ -73,6 +74,12 @@ impl Plan {
             scenario
                 .check()
                 .with_context(|| format!("scenario {}", scenario.name))?;
+            if !self.requires_vm && scenario.nic.is_some() {
+                bail!(
+                    "scenario {}: nic requires requires_vm = true",
+                    scenario.name
+                );
+            }
         }
         if self.scenarios.is_empty() {
             bail!("plan has no scenarios");
@@ -164,6 +171,8 @@ pub struct Scenario {
     pub in_flight: bool,
     /// Client that runs the recovery conversation instead of a curl probe.
     pub agent: Option<Agent>,
+    /// The VM host's NIC model, virtio by default.
+    pub nic: Option<Nic>,
 }
 
 /// One endpoint for the origin server, its certificate and both request paths.

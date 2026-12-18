@@ -44,6 +44,7 @@ Three names are reserved for groups. `all` selects all non-comparison scenarios 
 | `comparison` | `false` | Check the channel before the fault and measure reachability afterwards. Restart sukima after the check to clear its DNS cache unless the case sets `warmup = true`. |
 | `in_flight` | `false` | Apply the fault after the first SSE delta and check both the ongoing reply and a new request. Requires `inbound` and `comparison` to be off. |
 | `agent` | None | Set to `"claude-code"` to run one [agent session](#agent-recovery) per path. The model API uses `http://{listen}` through sukima. Use an outbound HTTP scenario with both `comparison` and `in_flight` off. |
+| `nic` | `"virtio"` | VM host NIC model: `"virtio"`, `"igb"` or `"e1000e"`. Other models get a single-queue TAP. Requires `requires_vm = true`. |
 
 ### Configuration overrides
 

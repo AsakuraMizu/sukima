@@ -26,9 +26,9 @@ mkdir -p root/applets root/bin root/dev root/etc root/proc root/run root/sys roo
 cp /bin/busybox root/bin/
 cp init root/init
 chmod +x root/init
-# Include modules for 9p, virtio networking and the matrix's queue and packet filters.
+# Include modules for 9p, the NIC models and the matrix's queue and packet filters.
 version=$(ls /lib/modules)
-for driver in virtio_pci virtio_net 9pnet_virtio 9p xsk_diag nf_tables sch_netem sch_ingress cls_u32 act_gact; do
+for driver in virtio_pci virtio_net igb e1000e 9pnet_virtio 9p xsk_diag nf_tables sch_netem sch_ingress cls_u32 act_gact; do
     modprobe --show-depends -S "$version" "$driver" >> modules
 done
 awk '/^insmod/ && !seen[$2]++ {print $2}' modules | while read -r module; do
