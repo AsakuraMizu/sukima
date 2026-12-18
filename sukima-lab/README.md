@@ -72,7 +72,7 @@ Each `[[cases]]` entry runs in a fresh topology. A case with neither `apply` nor
 | --- | --- | --- |
 | `name` | Required | Case name matched by `--filter`. |
 | `warmup` | `false` | Send a request before the fault and retain the channel's caches. An in-flight request already warms the channel. |
-| `apply` | None | Shell script to run on the host after sukima starts (`$SUKIMA_PID`), or on the agent's first turn. |
+| `apply` | None | Shell script to run on the host after sukima starts (`$SUKIMA_PID`), or on the agent's first turn, where `$SUKIMA_PID` is unset. |
 | `repair` | Required for agents | Command to restore connectivity after `apply`. Requires `apply` without `gw` or `warmup`. |
 | `gw` | None | Shell script to run on the gateway after `apply`. |
 | `direct_reachable` | `false` | Expect direct access to survive the fault in all scenarios (`true`) or only in the named ones (`{ scenarios = ["forward-tcp"] }`). |

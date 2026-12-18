@@ -78,9 +78,11 @@ impl Agent {
             Self::ClaudeCode => cc::command(base),
         };
         // When timeout exits as PID 1, the kernel also kills detached tools.
+        // The outer sukima PID means nothing inside the new PID namespace.
         let seconds = timeout.as_secs();
         format!(
             r#"set -eu
+unset SUKIMA_PID
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export HOME="$root/home" TMPDIR="$root/tmp"
