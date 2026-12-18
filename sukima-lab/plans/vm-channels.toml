@@ -1,0 +1,39 @@
+# The host turns on another channel. Only drivers that allow it while sukima is attached take
+# part: virtio_net refuses with native XDP, and e1000e has no channels.
+requires_vm = true
+
+[[scenarios]]
+name = "virtio-generic"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+
+[[scenarios]]
+name = "igb-native"
+default = true
+nic = "igb"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+
+# sukima has to bind an AF_XDP socket on each receive queue before the probes start; a probe's
+# flows may all land on a queue it already serves.
+[[cases]]
+name = "queues-changed"
+direct_reachable = true
+apply = '''
+set -eu
+# The maximum, then the current count.
+set -- $(ethtool -l eth0 | awk '/^Combined/ {print $2}')
+test "$#" -eq 2
+test "$2" -lt "$1"
+count=$(($2 + 1))
+ethtool -L eth0 combined "$count"
+test "$(ethtool -l eth0 | awk '/^Combined/ {n = $2} END {print n}')" -eq "$count"
+for _ in $(seq 100); do
+    [ "$(ss -H --xdp | wc -l)" -eq "$(ls -d /sys/class/net/eth0/queues/rx-* | wc -l)" ] && exit 0
+    sleep 0.1
+done
+echo "sukima did not bind the new queues: $(ss -H --xdp)" >&2
+exit 1
+'''

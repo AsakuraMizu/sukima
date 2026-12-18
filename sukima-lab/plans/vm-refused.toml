@@ -1,0 +1,35 @@
+# Native XDP that the driver cannot attach: sukima must exit at startup instead of falling back to
+# generic mode, and the host must still reach the origin.
+requires_vm = true
+
+[[scenarios]]
+name = "e1000e-native"
+default = true
+nic = "e1000e"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+refused = "in native mode"
+
+# Frames larger than one receive buffer.
+[[scenarios]]
+name = "virtio-native-mtu9000"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+prepare = "ip link set eth0 mtu 9000"
+refused = "in native mode"
+
+[[scenarios]]
+name = "igb-native-mtu9000"
+default = true
+nic = "igb"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+prepare = "ip link set eth0 mtu 9000"
+refused = "in native mode"
+
+[[cases]]
+name = "startup"

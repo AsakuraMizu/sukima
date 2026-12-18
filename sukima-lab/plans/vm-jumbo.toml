@@ -1,0 +1,39 @@
+# Jumbo frames end to end: every link between the host and the origin takes them, so the direct
+# request carries them both ways. sukima keeps its own packets at 1280 bytes. igb refuses the MTU
+# while native XDP is attached, so it takes part in generic mode only.
+requires_vm = true
+
+[[scenarios]]
+name = "virtio-generic"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+
+# virtio_net drops received frames that exceed one buffer, the host's included.
+[[scenarios]]
+name = "virtio-native"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+config = { xdp-mode = "native" }
+
+[[scenarios]]
+name = "igb-generic"
+default = true
+nic = "igb"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+
+[[scenarios]]
+name = "e1000e-generic"
+default = true
+nic = "e1000e"
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+
+[[cases]]
+name = "mtu-jumbo"
+apply = "ip link set eth0 mtu 9000"
+gw = "ip link set eth0 mtu 9000 && ip link set eth1 mtu 9000"
+origin = "ip link set eth0 mtu 9000"
+direct_reachable = { scenarios = ["virtio-generic", "igb-generic", "e1000e-generic"] }

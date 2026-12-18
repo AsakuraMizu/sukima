@@ -1,0 +1,22 @@
+# The host's packets that the hypervisor merged pass through generic XDP. Only virtio_net has
+# hardware GRO here, and with native XDP attached it keeps hardware GRO off whatever the feature
+# flag says.
+requires_vm = true
+
+[[scenarios]]
+name = "virtio-generic"
+default = true
+probe = "http://{listen}/v1/messages"
+timeout_secs = 20
+
+# Attaching generic XDP turned hardware GRO off. Turned back on, it hands generic XDP the host's
+# packets merged up to 64 KiB, which must still reach the host while sukima keeps working.
+[[cases]]
+name = "gro-hw-on"
+direct_reachable = true
+apply = '''
+set -eu
+ethtool -k eth0 | grep -q '^rx-gro-hw: off$'
+ethtool -K eth0 rx-gro-hw on
+ethtool -k eth0 | grep -q '^rx-gro-hw: on$'
+'''

@@ -111,7 +111,13 @@ The lab checks the conversation in aimock's journal and independently verifies c
 
 ## VM hosts
 
-Run `./sukima-lab/run.sh --vm` to try [vm.toml](plans/vm.toml). Its scenarios run sukima in generic and native XDP mode on virtio, in native mode on igb, and with `--scenario all` in generic mode on e1000e, whose `prepare` checks that native mode refuses to start there. Its cases change kernel-wide state (receive budgets, the wall clock), rebind the NIC driver, change channels, MTU and offloads, break routing and the firewall together, or make every hook on the device drop.
+Run `./sukima-lab/run.sh --vm` to run the VM plans. Scenarios are named by NIC and XDP mode, the same name meaning the same host in every plan:
+
+- [vm.toml](plans/vm.toml): faults every scenario meets alike, on virtio in generic and native mode, igb in native mode and e1000e in generic mode. Its cases change kernel-wide state (receive budgets, the wall clock), cycle the link, rebind the NIC driver, turn offloads off, break routing and the firewall together, or make every hook on the device drop.
+- [vm-channels.toml](plans/vm-channels.toml): a channel count change, where the driver allows one while sukima is attached.
+- [vm-jumbo.toml](plans/vm-jumbo.toml): jumbo frames on every link between the host and the origin.
+- [vm-hardware-gro.toml](plans/vm-hardware-gro.toml): the host's packets that virtio's hypervisor merged, passing through generic XDP.
+- [vm-refused.toml](plans/vm-refused.toml): native XDP the driver cannot attach, which sukima must refuse at startup.
 
 - With no plan files, `--vm` selects all plans marked `requires_vm = true`. Use `-j` to change the default of two guests at a time.
 - Set `requires_vm = true` at the top of plans that change global kernel state to prevent runs on the shared kernel. Only `host` runs in a VM. **Gateway and origin scripts still share the Docker host's kernel.**
